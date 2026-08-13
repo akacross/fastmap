@@ -1,6 +1,6 @@
 script_name("fastmap")
 script_description("Full-screen world map, minimap and a path-node GPS router.")
-script_version("0.1.0")
+script_version("0.1.1")
 script_authors("akacross")
 script_url("https://akacross.net/")
 
@@ -52,6 +52,151 @@ local DEPENDENCIES = {
     {name = 'akacross.claims',    var = 'claimsM', required = false},
     {name = 'fAwesome5',          var = 'fa', required = false},
 }
+
+--[[
+    Self-heal: the files this mod ships, and where to refetch them.
+
+    Deliberately NOT the DEPENDENCIES table. That one is the require manifest -
+    deps.load() requires every entry in order, and the entry's load sequence
+    depends on that order, so hanging file paths off it would mean requiring
+    modules early just to know their filenames.
+
+    This is a plain path list, checked with doesFileExist before anything is
+    required. It covers every file the archive contains that is ours to serve:
+    the akacross shared layer and lib/fastmap. Third-party libraries (mimgui,
+    samp.events, lanes, vkeys) are excluded on purpose - they are not ours to
+    redistribute from this repo, and a missing one is a broken install rather
+    than a missing update.
+
+    `akacross.style` and `akacross.interface` are in this list but not in
+    DEPENDENCIES: fastmap.settings requires them directly, so a missing copy
+    used to fail deep inside that module rather than being named up front.
+]]
+local LIB_URL = 'https://gitlab.com/akacross/fastmap/-/raw/main/lib/'
+local OWN_FILES = {
+    'akacross/claims.lua', 'akacross/colors.lua', 'akacross/config.lua',
+    'akacross/cursor.lua', 'akacross/deps.lua', 'akacross/functions.lua',
+    'akacross/imgui_funcs.lua', 'akacross/interface.lua', 'akacross/keybinds.lua',
+    'akacross/scale.lua', 'akacross/style.lua', 'akacross/window.lua',
+    'fastmap/capture.lua', 'fastmap/fastmap.lua', 'fastmap/settings.lua',
+    'fastmap/textures.lua',
+    'fastmap/gps/astar.lua', 'fastmap/gps/config.lua', 'fastmap/gps/init.lua',
+    'fastmap/gps/nodes.lua', 'fastmap/gps/poi.lua', 'fastmap/gps/render_map.lua',
+    'fastmap/gps/route.lua',
+}
+
+--[[
+    SELF-HEAL, and why it runs before a single require().
+
+    An install missing part of lib/ used to be terminal: deps.load() named the
+    modules it could not find and the mod refused to start, with no way back
+    except unpacking the archive again. That is the exact failure a partial
+    extraction produces - drop in the entry, miss lib/akacross, and every shared
+    module is gone.
+
+    So: check the files first, fetch what is absent, reload once.
+
+    Order matters. This runs BEFORE require() of anything, because the point is
+    to repair the very files require() is about to look for. It uses nothing but
+    MoonLoader natives for the same reason - reaching for akacross.deps here
+    would make the healer depend on a file it exists to restore.
+
+    Reload rather than continue: the entry builds its config tables, window
+    descriptors and keybinds at load time, so there is no seam to resume from
+    once files arrive. A clean restart of the script is simpler than a partial
+    one, and MoonLoader gives us exactly that.
+
+    LOOP GUARD. A reload after a download that did not actually fix anything
+    would loop forever - a 404, a dead network, a read-only lib/. The marker
+    file records what was attempted; if the same files are still missing on the
+    next pass, the mod reports and stays down instead of cycling.
+]]
+local function selfHeal()
+    local libDir = getWorkingDirectory() .. '\\lib\\'
+    local marker = getWorkingDirectory() .. '\\config\\fastmap\\.selfheal'
+
+    local missing = {}
+    for _, rel in ipairs(OWN_FILES) do
+        local path = libDir .. rel:gsub('/', '\\')
+        local f = io.open(path, 'rb')
+        if f then
+            local head = f:read(16)
+            f:close()
+            if not head or #head == 0 then missing[#missing + 1] = rel end
+        else
+            missing[#missing + 1] = rel
+        end
+    end
+    if #missing == 0 then return false end
+
+    -- Already tried this exact set and they are still missing: stop.
+    local want = table.concat(missing, ',')
+    local mf = io.open(marker, 'rb')
+    local prev = mf and mf:read('*a') or nil
+    if mf then mf:close() end
+    if prev == want then
+        print(("[FM] %d file(s) still missing after a repair attempt - not retrying:")
+            :format(#missing))
+        for _, rel in ipairs(missing) do print("      lib/" .. rel) end
+        print("[FM] reinstall from https://gitlab.com/akacross/fastmap/-/releases")
+        os.remove(marker)
+        return false
+    end
+
+    createDirectory(getWorkingDirectory() .. '\\config')
+    createDirectory(getWorkingDirectory() .. '\\config\\fastmap')
+    mf = io.open(marker, 'wb')
+    if mf then mf:write(want); mf:close() end
+
+    print(("[FM] %d file(s) missing from lib/ - repairing from the release repo")
+        :format(#missing))
+
+    local done, total = 0, #missing
+    for _, rel in ipairs(missing) do
+        local path = libDir .. rel:gsub('/', '\\')
+        local dir = path:match('^(.*)\\[^\\]+$')
+        if dir then createDirectory(dir) end
+        downloadUrlToFile(LIB_URL .. rel, path, function(_, status)
+            if status == 6 then done = done + 1 end
+        end)
+    end
+
+    lua_thread.create(function()
+        local waited = 0
+        while done < total and waited < 60000 do wait(250); waited = waited + 250 end
+        wait(500)  -- settle: MoonLoader fires status 6 before the handle closes
+
+        local bad = {}
+        for _, rel in ipairs(missing) do
+            local path = libDir .. rel:gsub('/', '\\')
+            local ok = false
+            local f = io.open(path, 'rb')
+            if f then
+                local head = f:read(256) or ''
+                f:close()
+                -- a 404 arrives as an HTML page that would happily save as .lua
+                ok = #head > 0 and not head:find('^%s*<') and loadfile(path) ~= nil
+            end
+            if not ok then os.remove(path); bad[#bad + 1] = rel end
+        end
+
+        if #bad > 0 then
+            print(("[FM] repair failed for %d file(s); check your connection"):format(#bad))
+            for _, rel in ipairs(bad) do print("      lib/" .. rel) end
+            return
+        end
+        os.remove(marker)
+        print("[FM] repaired - reloading")
+        thisScriptRef:reload()
+    end)
+    return true
+end
+
+if selfHeal() then
+    -- Downloading. Park this instance; the reload above starts a clean one.
+    function main() wait(-1) end
+    return
+end
 
 -- akacross.deps is OPTIONAL (docs/SHARED_RUNTIME.md): deleting it must never
 -- stop a script loading. Same fallback shape as autofps and driving.

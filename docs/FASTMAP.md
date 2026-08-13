@@ -131,8 +131,29 @@ nodes - read those before touching any blip, checkpoint or `ffi.cdef` code.
 
 ## Known gaps
 
-- **No self-heal.** The dependency manifest has no download entries, so a
-  missing `lib/` file is a hard failure rather than something the mod fetches.
-  Only the map atlases install themselves.
-- **No update check.** The version is static; there is no `update.json` channel.
+- **No update check.** The version is static; there is no `update.json` channel,
+  so a new release has to be installed by hand.
+
+## Self-heal
+
+A missing `lib/` file is repaired rather than fatal. Before anything is
+`require`d, the entry checks every file it ships against `OWN_FILES`, fetches
+whatever is absent or empty from
+`https://gitlab.com/akacross/fastmap/-/raw/main/lib/`, validates it (non-empty,
+not a 404 page, parses as Lua) and reloads the script.
+
+That covers the common install mistake: dropping in `fastmap.lua` without
+`lib/akacross/`, which leaves every shared module missing. `akacross.config` and
+`akacross.window` are the tell - autobind does not ship those, so an install
+that has `colors`/`functions`/`cursor`/`imgui_funcs` but not those two got its
+`lib/akacross` from autobind and never received this mod's.
+
+Third-party libraries (mimgui, samp.events, lanes, vkeys) are deliberately
+**not** covered: they are not ours to serve from this repo, and a missing one is
+a broken install rather than a missing update.
+
+A repair that does not fix anything will not loop. The attempted file list is
+written to `config/fastmap/.selfheal`; if the same files are still missing on
+the next pass the mod reports them and stays down, clearing the marker so a
+later launch may try again once the network is back.
 - **The GPS HUD was removed.** `Gps.Hud*` config keys have no reader.

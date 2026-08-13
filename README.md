@@ -78,9 +78,15 @@ Coexistence is `akacross.claims`, not a flag: this declares
 
 ## Known gaps
 
-- No self-heal: a missing `lib/` file is a hard failure rather than something
-  the mod re-downloads. Only the map atlases install themselves.
-- No update check - the version is static.
+- No update check - the version is static, so a new release is a manual install.
+
+## Self-heal
+
+A missing `lib/` file is repaired, not fatal. Before anything is required the
+entry checks every file it ships, refetches whatever is absent from this repo,
+validates it (non-empty, not a 404 page, parses as Lua) and reloads. Third-party
+libraries are excluded - not ours to serve. A repair that fixes nothing does not
+loop: the attempt is recorded and the mod reports and stays down instead.
 
 ## License
 

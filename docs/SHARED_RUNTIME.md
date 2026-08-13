@@ -40,7 +40,7 @@ manifest-plus-pcall-loop already exist:
 | Script | Lines | Manifest | Downloads | Version pins | Self-heal |
 |---|---:|---|---|---|---|
 | [autobind.lua:199](../autobind.lua#L199) | ~647 | 26 entries | yes | yes | yes |
-| [reports.lua:76](../reports.lua#L76) | ~100 | 8 entries | yes (own `downloadFiles`) | no | no |
+| ~~[reports.lua:76](../reports.lua#L76)~~ | ~~100~~ -> 30 | 15 entries | validated via `deps` tier 1 | no | no |
 | [autofps.lua:25](../autofps.lua#L25) | ~35 | 9 entries | no | no | no |
 
 `sprint`, `admintools`, `fixes`, `adminchatcolour` have none and call `require`
@@ -271,7 +271,7 @@ one real improvement to make while moving it.
 | | Now | After | Status |
 |---|---:|---:|---|
 | autofps.lua inline | 44 | 21 | **done**, -23 |
-| reports.lua inline | ~100 | ~20 | deferred |
+| reports.lua inline | ~100 | 30 | **done** (0.2.0) |
 | autobind.lua inline | ~647 | ~90 (manifest + pins only) | tier 1 |
 | fastmap (projected) | ~647 | ~20 | after tier 1 |
 | `lib/akacross/deps.lua` | 0 | 171 (tier 0) | **done** |
@@ -349,10 +349,14 @@ quiet, with no code deleted and no flag to forget to flip back.
 
 Each step verifiable in-game before the next, per the working rules.
 
-1. ~~`lib/akacross/deps.lua` at tier 0. Port `autofps`.~~ **Done.** `reports`
-   deliberately left alone for now; it is the one port that also needs
-   `globals` and `extras`, both of which `deps` supports but neither of which
-   has been exercised in-game yet.
+1. ~~`lib/akacross/deps.lua` at tier 0. Port `autofps`.~~ **Done.**
+   ~~`reports` deliberately left alone for now~~ - **`reports` is ported too,
+   in 0.2.0.** It exercises `extras` (moonloader's `download_status`) and an
+   optional dependency (`fAwesome5`); it does NOT need `globals`, because the
+   port made every module a named local instead. Its self-updater uses tier 1's
+   `deps.validate` / `deps.installFile` rather than trusting a download, which
+   answers open question 5: staging and validation belong in `deps`, the
+   version check and the prompt stay with the mod.
 2. ~~Port `sprint`, `badge`, `admintools`, `dialogrestore`, `adminchatcolour`.~~
    **Decided against.** These were tried and reverted. A script with one
    dependency does not benefit from acquiring a second one to guard the first:
