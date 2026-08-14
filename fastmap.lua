@@ -1,6 +1,6 @@
 script_name("fastmap")
 script_description("Full-screen world map, minimap and a path-node GPS router.")
-script_version("0.1.1")
+script_version("0.1.2")
 script_authors("akacross")
 script_url("https://akacross.net/")
 

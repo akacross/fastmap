@@ -1203,6 +1203,43 @@ local function fastmapCoordBlips(drawList, scrollX, scrollY, windowPos, name)
     end
 end
 
+--[[
+    Height-marker geometry: why a box is not drawn at `size`.
+
+    Every height marker on this map - checkpoint, vehicle, player - is a filled
+    box while the target is at your level, and a triangle when it is above or
+    below. The triangle is deliberately drawn OUTSIDE the box, padded by
+    HEIGHT_TRI_PAD on each side and again at its point, so it spans
+    (size + 2*pad) wide by (size + pad) tall.
+
+    Despite the bigger bounding box the triangle carries HALF the ink, because
+    that is what a triangle is. At the full map's defaults (size 12.8) the box
+    covers 164 px2 against the arrow's 113 - about 45% more - and that is what
+    reads as "the squares are bigger than the arrows" even though both come from
+    the same icon setting.
+
+    So the box is matched to the arrow on AREA rather than on side length:
+
+        side = sqrt(triangle area) = sqrt(0.5 * (size + 2*pad) * (size + pad))
+
+    CLAMPED TO SHRINK ONLY. The padding is a fixed pixel amount, so it dominates
+    at small sizes: on the mini map (size 3.84) the same formula wants a LARGER
+    box, because down there the arrow really is the bigger shape. Growing the
+    marker is not what anyone means by "make them match", so the clamp keeps
+    this a correction where the box is too heavy and a no-op everywhere else.
+
+    Defined ABOVE the three renderers on purpose. They are closures, so a local
+    declared after them would not be in scope and would resolve as a nil global
+    at call time - a crash in a render path, found the only way that is cheap:
+    before shipping it.
+]]
+local HEIGHT_TRI_PAD = 1.5
+
+local function heightBoxSide(size)
+    local matched = math.sqrt(0.5 * (size + HEIGHT_TRI_PAD * 2) * (size + HEIGHT_TRI_PAD))
+    return matched < size and matched or size
+end
+
 renderCheckpoint = function(drawList, scrollX, scrollY, windowPos, name, cpX, cpY, cpZ, cpType, cpColor)
     local mapData = customMapData[name]
     local size = mapData.sizes.Checkpoint[0]
@@ -1231,29 +1268,34 @@ renderCheckpoint = function(drawList, scrollX, scrollY, windowPos, name, cpX, cp
     local cx, cy = checkpointScreenX + half, checkpointScreenY + half
     local fillCol = imgui.GetColorU32Vec4(imgui.ImVec4(cpColor.r / 255, cpColor.g / 255, cpColor.b / 255, cpColor.a / 255))
     if dz <= ABOVE_THRESHOLD and dz >= BELOW_THRESHOLD then --middle
+        -- Matched to the arrow's ink rather than drawn at `size` (heightBoxSide),
+        -- and centred on (cx, cy) - the same point the arrow branches use - so
+        -- the marker does not shift as the target crosses a level.
+        local box = heightBoxSide(size)
+        local bx, by = cx - box / 2, cy - box / 2
         drawList:AddRectFilled(
-            imgui.ImVec2(checkpointScreenX, checkpointScreenY),
-            imgui.ImVec2(checkpointScreenX + size, checkpointScreenY + size),
+            imgui.ImVec2(bx, by),
+            imgui.ImVec2(bx + box, by + box),
             fillCol
         )
         drawList:AddRect(
-            imgui.ImVec2(checkpointScreenX - (borderSize / 2), checkpointScreenY - (borderSize / 2)),
-            imgui.ImVec2(checkpointScreenX + size + (borderSize / 2), checkpointScreenY + size + (borderSize / 2)),
+            imgui.ImVec2(bx - (borderSize / 2), by - (borderSize / 2)),
+            imgui.ImVec2(bx + box + (borderSize / 2), by + box + (borderSize / 2)),
             imgui.GetColorU32Vec4(imgui.ImVec4(0, 0, 0, cpColor.a / 255)),
             0.0,
             0,
             borderSize
         )
     elseif dz < BELOW_THRESHOLD then -- below the player: down-pointing (RADAR_TRACE_HIGH)
-        local p1 = imgui.ImVec2(cx, cy + half + 1.5)
-        local p2 = imgui.ImVec2(cx - half - 1.5, cy - half)
-        local p3 = imgui.ImVec2(cx + half + 1.5, cy - half)
+        local p1 = imgui.ImVec2(cx, cy + half + HEIGHT_TRI_PAD)
+        local p2 = imgui.ImVec2(cx - half - HEIGHT_TRI_PAD, cy - half)
+        local p3 = imgui.ImVec2(cx + half + HEIGHT_TRI_PAD, cy - half)
         drawList:AddTriangleFilled(p1, p2, p3, fillCol)
         drawList:AddTriangle(p1, p2, p3, imgui.GetColorU32Vec4(imgui.ImVec4(0, 0, 0, cpColor.a / 255)), borderSize * 2)
     else -- above the player: up-pointing (RADAR_TRACE_LOW)
-        local p1 = imgui.ImVec2(cx, cy - half - 1.5)
-        local p2 = imgui.ImVec2(cx - half - 1.5, cy + half)
-        local p3 = imgui.ImVec2(cx + half + 1.5, cy + half)
+        local p1 = imgui.ImVec2(cx, cy - half - HEIGHT_TRI_PAD)
+        local p2 = imgui.ImVec2(cx - half - HEIGHT_TRI_PAD, cy + half)
+        local p3 = imgui.ImVec2(cx + half + HEIGHT_TRI_PAD, cy + half)
         drawList:AddTriangleFilled(p1, p2, p3, fillCol)
         drawList:AddTriangle(p1, p2, p3, imgui.GetColorU32Vec4(imgui.ImVec4(0, 0, 0, cpColor.a / 255)), borderSize * 2)
     end
@@ -1277,30 +1319,35 @@ local renderVehicle = function(drawList, scrollX, scrollY, windowPos, name, vX, 
     local cx = vehicleScreenX + half
     local cy = vehicleScreenY + half
     if dz >= -thrUp and dz <= thrDown then
+        -- Matched to the arrow's ink rather than drawn at `size` (heightBoxSide),
+        -- centred on the same point the arrow branches use.
+        local box = heightBoxSide(size)
+        local bx, by = cx - box / 2, cy - box / 2
         drawList:AddRectFilled(
-            imgui.ImVec2(vehicleScreenX, vehicleScreenY),
-            imgui.ImVec2(vehicleScreenX + size, vehicleScreenY + size),
+            imgui.ImVec2(bx, by),
+            imgui.ImVec2(bx + box, by + box),
             imgui.GetColorU32Vec4(imgui.ImVec4(vehicleColor.r, vehicleColor.g, vehicleColor.b, 0.5))
         )
         drawList:AddRect(
-            imgui.ImVec2(vehicleScreenX - (borderSize / 2), vehicleScreenY - (borderSize / 2)),
-            imgui.ImVec2(vehicleScreenX + size + (borderSize / 2), vehicleScreenY + size + (borderSize / 2)),
+            imgui.ImVec2(bx - (borderSize / 2), by - (borderSize / 2)),
+            imgui.ImVec2(bx + box + (borderSize / 2), by + box + (borderSize / 2)),
             imgui.GetColorU32Vec4(imgui.ImVec4(0, 0, 0, 1.0)),
             0.0,
             0,
             borderSize
         )
     elseif dz < -thrUp then
-        local p1 = imgui.ImVec2(cx, cy + half + 1.5)
-        local p2 = imgui.ImVec2(cx - half - 1.5, cy - half)
-        local p3 = imgui.ImVec2(cx + half + 1.5, cy - half)
+        local p1 = imgui.ImVec2(cx, cy + half + HEIGHT_TRI_PAD)
+        local p2 = imgui.ImVec2(cx - half - HEIGHT_TRI_PAD, cy - half)
+        local p3 = imgui.ImVec2(cx + half + HEIGHT_TRI_PAD, cy - half)
         local fillCol = imgui.GetColorU32Vec4(imgui.ImVec4(vehicleColor.r, vehicleColor.g, vehicleColor.b, 0.5))
         drawList:AddTriangleFilled(p1, p2, p3, fillCol)
         drawList:AddTriangle(p1, p2, p3, imgui.GetColorU32Vec4(imgui.ImVec4(0, 0, 0, 1.0)), borderSize * 2)
     elseif dz > thrDown then
-        local p1 = imgui.ImVec2(cy and cx or cx, cy - half - 1.5)
-        local p2 = imgui.ImVec2(cx - half - 1.5, cy + half)
-        local p3 = imgui.ImVec2(cx + half + 1.5, cy + half)
+        -- was `cy and cx or cx`, a leftover that evaluated to cx either way
+        local p1 = imgui.ImVec2(cx, cy - half - HEIGHT_TRI_PAD)
+        local p2 = imgui.ImVec2(cx - half - HEIGHT_TRI_PAD, cy + half)
+        local p3 = imgui.ImVec2(cx + half + HEIGHT_TRI_PAD, cy + half)
         local fillCol = imgui.GetColorU32Vec4(imgui.ImVec4(vehicleColor.r, vehicleColor.g, vehicleColor.b, 0.5))
         drawList:AddTriangleFilled(p1, p2, p3, fillCol)
         drawList:AddTriangle(p1, p2, p3, imgui.GetColorU32Vec4(imgui.ImVec4(0, 0, 0, 1.0)), borderSize * 2)
@@ -1337,31 +1384,37 @@ local renderPlayer = function(drawList, scrollX, scrollY, windowPos, name, pX, p
         local cx = playerScreenX + half
         local cy = playerScreenY + half
         if dz >= -thrUp and dz <= thrDown then
+            -- Matched to the arrow's ink rather than drawn at `size` - see
+            -- heightBoxSide. Centred on (cx, cy), the same point the arrow
+            -- branches use, so the marker does not shift as a player moves
+            -- between levels.
+            local box = heightBoxSide(size)
+            local bx, by = cx - box / 2, cy - box / 2
             drawList:AddRectFilled(
-                imgui.ImVec2(playerScreenX, playerScreenY),
-                imgui.ImVec2(playerScreenX + size, playerScreenY + size),
+                imgui.ImVec2(bx, by),
+                imgui.ImVec2(bx + box, by + box),
                 imgui.GetColorU32Vec4(imgui.ImVec4(playerColor.r, playerColor.g, playerColor.b, playerColor.a)),
                 borderSize
             )
             drawList:AddRect(
-                imgui.ImVec2(playerScreenX - (borderSize / 2), playerScreenY - (borderSize / 2)),
-                imgui.ImVec2(playerScreenX + size + (borderSize / 2), playerScreenY + size + (borderSize / 2)),
+                imgui.ImVec2(bx - (borderSize / 2), by - (borderSize / 2)),
+                imgui.ImVec2(bx + box + (borderSize / 2), by + box + (borderSize / 2)),
                 imgui.GetColorU32Vec4(imgui.ImVec4(0, 0, 0, playerColor.a)),
                 0.0,
                 0,
                 borderSize
             )
         elseif dz > -thrUp then
-            local p1 = imgui.ImVec2(cx, cy - half - 1.5)
-            local p2 = imgui.ImVec2(cx - half - 1.5, cy + half)
-            local p3 = imgui.ImVec2(cx + half + 1.5, cy + half)
+            local p1 = imgui.ImVec2(cx, cy - half - HEIGHT_TRI_PAD)
+            local p2 = imgui.ImVec2(cx - half - HEIGHT_TRI_PAD, cy + half)
+            local p3 = imgui.ImVec2(cx + half + HEIGHT_TRI_PAD, cy + half)
             local fillCol = imgui.GetColorU32Vec4(imgui.ImVec4(playerColor.r, playerColor.g, playerColor.b, playerColor.a))
             drawList:AddTriangleFilled(p1, p2, p3, fillCol)
             drawList:AddTriangle(p1, p2, p3, imgui.GetColorU32Vec4(imgui.ImVec4(0, 0, 0, playerColor.a)), borderSize * 2)
         elseif dz < thrDown then
-            local p1 = imgui.ImVec2(cx, cy + half + 1.5)
-            local p2 = imgui.ImVec2(cx - half - 1.5, cy - half)
-            local p3 = imgui.ImVec2(cx + half + 1.5, cy - half)
+            local p1 = imgui.ImVec2(cx, cy + half + HEIGHT_TRI_PAD)
+            local p2 = imgui.ImVec2(cx - half - HEIGHT_TRI_PAD, cy - half)
+            local p3 = imgui.ImVec2(cx + half + HEIGHT_TRI_PAD, cy - half)
             local fillCol = imgui.GetColorU32Vec4(imgui.ImVec4(playerColor.r, playerColor.g, playerColor.b, playerColor.a))
             drawList:AddTriangleFilled(p1, p2, p3, fillCol)
             drawList:AddTriangle(p1, p2, p3, imgui.GetColorU32Vec4(imgui.ImVec4(0, 0, 0, playerColor.a)), borderSize * 2)
