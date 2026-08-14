@@ -83,40 +83,52 @@ end
 -- TextColoredRGB runs for every colored label and every tooltip, almost
 -- always with the SAME string as last frame. Parsing ({RRGGBB[AA]} tokens)
 -- is therefore cached per unique string (segment colors as ready ImVec4s;
--- `false` = "use the style text color at draw time"), the chat display
--- mode is read once per frame instead of per text segment, and plain
--- strings take a token-free fast path.
+-- `false` = "use the style text color at draw time"), and plain strings
+-- take a token-free fast path.
 
 local BLACK_OUTLINE = imgui.ImVec4(0, 0, 0, 1)
 local outlinePos = imgui.ImVec2(0, 0)
 
-local chatModeFrame, chatModeValue = -1, 0
-local function chatDisplayMode()
-    local frame = imgui.GetFrameCount()
-    if frame ~= chatModeFrame then
-        chatModeFrame = frame
-        chatModeValue = sampGetChatDisplayMode()
-    end
-    return chatModeValue
-end
+--[[
+    The black 1px outline, drawn unconditionally.
 
+    This used to be gated on SA-MP's chat display mode (SFAPI's ChatDisplayMode:
+    0 OFF, 1 LIGHT = text with no background box, 2 FULL = with the box) and
+    tested `== 2`, so the outline appeared in FULL and vanished in LIGHT - two
+    modes that are both "chat is on". Cycling chat with F7 restyled every menu
+    label and tooltip in the mod, for a reason no player could connect to the
+    key they had just pressed.
+
+    The gate is gone rather than corrected, because it was never load-bearing:
+    every caller draws inside one of OUR ImGui windows - menu labels, locker
+    lists, CustomTooltip - and never over the raw game world, so the player's
+    chat setting has no bearing on whether this text is legible. It read as
+    something carried forward rather than decided.
+
+    The per-frame chat-mode cache went with it; it existed only to keep this
+    branch off sampGetChatDisplayMode on a hot path.
+
+    Cost: 5 text draws per segment instead of 1, now on every segment rather
+    than only in FULL mode. That is what it already did for anyone whose chat
+    sat in the default mode, so this is not a new worst case - just a consistent
+    one. If it ever needs to be optional it should be a style setting, not a
+    reading of an unrelated game option.
+]]
 local function drawTextSegment(str, color)
-    if chatDisplayMode() == 2 then
-        local pos = imgui.GetCursorPos()
-        outlinePos.x, outlinePos.y = pos.x + 1, pos.y
-        imgui.SetCursorPos(outlinePos)
-        imgui.TextColored(BLACK_OUTLINE, str)
-        outlinePos.x = pos.x - 1
-        imgui.SetCursorPos(outlinePos)
-        imgui.TextColored(BLACK_OUTLINE, str)
-        outlinePos.x, outlinePos.y = pos.x, pos.y + 1
-        imgui.SetCursorPos(outlinePos)
-        imgui.TextColored(BLACK_OUTLINE, str)
-        outlinePos.y = pos.y - 1
-        imgui.SetCursorPos(outlinePos)
-        imgui.TextColored(BLACK_OUTLINE, str)
-        imgui.SetCursorPos(pos)
-    end
+    local pos = imgui.GetCursorPos()
+    outlinePos.x, outlinePos.y = pos.x + 1, pos.y
+    imgui.SetCursorPos(outlinePos)
+    imgui.TextColored(BLACK_OUTLINE, str)
+    outlinePos.x = pos.x - 1
+    imgui.SetCursorPos(outlinePos)
+    imgui.TextColored(BLACK_OUTLINE, str)
+    outlinePos.x, outlinePos.y = pos.x, pos.y + 1
+    imgui.SetCursorPos(outlinePos)
+    imgui.TextColored(BLACK_OUTLINE, str)
+    outlinePos.y = pos.y - 1
+    imgui.SetCursorPos(outlinePos)
+    imgui.TextColored(BLACK_OUTLINE, str)
+    imgui.SetCursorPos(pos)
     imgui.TextColored(color, str)
 end
 
