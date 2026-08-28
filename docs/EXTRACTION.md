@@ -49,7 +49,7 @@ the files being moved.
 | Cursor/input/lock | `akacross.cursor` | already shared |
 | Dependency load/heal | inline in autobind | `akacross.deps` tiers 0+1 |
 | Config load/save | `autobind/core.lua` (~100 of 488 lines) | needs promoting |
-| Window/menu registry | inline in `autobind.lua` (`menu`, `buildWindowSizes`) | needs promoting |
+| Window/menu registry | `akacross.window` | **promoted, and autobind now consumes it** (SPLIT_RP.md A1) |
 | Keybind registration | `autobind/keybinds.lua` | entangled with autobind's settings UI |
 | Settings UI widgets | `autobind/ui/{style,widgets}.lua` | entangled |
 
@@ -154,6 +154,23 @@ verified running.
    **Prerequisite for step 5:** autobind has to become claims-aware for the
    stand-down to work. A mod cannot silence a copy that is not asking. That
    edit to autobind lands with the driving extraction, not before.
+4a. **`akacross.ui`** - DONE (2026-08-21, with vstorage/B5). The Font Awesome
+   icon lookup, the nine overlay pivots, and the colour editor that bridges an
+   ImVec4 config field to ImGui's `float[3]`/`[4]`.
+
+   Promoted out of `wanted.ui`, where it was written to give that mod a seam of
+   exactly zero against autobind (step 5 below made the same call for driving's
+   settings module). Nothing in it was ever about wanted lists, and the moment
+   `vstorage` needed the same three the choice was one copy here or two copies
+   drifting apart. `lib/wanted/ui.lua` is a re-export, so that mod's ~30 call
+   sites, its DEPENDENCIES entry and its self-heal manifest are untouched -
+   the same shape `autobind/ui/scale.lua` took in step 1.
+
+   **It exposed a gap in the export audit.** A shim's whole body is
+   `return require('other')`, so `exports.lua` read it as a module exporting
+   nothing and reported thirteen false failures for one correct refactor. It
+   follows the redirect now, with a cycle guard.
+
 5. **Extract driving** - IN PROGRESS. The mod runs; the settings UI does not
    exist yet.
 

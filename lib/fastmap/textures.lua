@@ -16,6 +16,11 @@
     paths and this reads `Files.map`, `Files.mapDds`, and so on.
 ]]
 
+-- Required here rather than read as a global: autobind published every
+-- dependency into _G (autobind.lua:759), the standalone entry keeps them
+-- local, and this module was lifted across unchanged. See fastmap.lua.
+local imgui = require('mimgui')
+
 local M = { _VERSION = '0.1.0' }
 
 -- No skins entry: that atlas is autobind's (its skins/names menus), and the

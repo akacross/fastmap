@@ -36,7 +36,7 @@
 ]]
 
 local deps = {}
-deps._VERSION = '0.1.0'
+deps._VERSION = '0.4.0'
 
 -- Colour of the in-chat fatal notice. Matches what autofps used before this
 -- module existed.
@@ -511,6 +511,156 @@ function Installer:versionsToFetch(stale, satisfied)
     end
 
     return fetch, changed, state
+end
+
+-- ---------------------------------------------------------------------------
+-- Self-heal
+-- ---------------------------------------------------------------------------
+--[[
+    selfHeal(cfg) -> true if a repair was started
+
+    ONE IMPLEMENTATION. This was five near-identical copies - hud, driving,
+    wanted, vstorage and fastmap each carried 78 to 96 lines of it - and they
+    had already begun to drift: the marker path, the reinstall URL and the
+    wording of every message were per-mod, but so were the details that
+    matter (one checked `#head == 0`, another did not; the loop guard was
+    spelled two different ways).
+
+    WHAT IT IS FOR
+
+    An install missing part of lib/ is otherwise terminal: deps.load() names
+    the modules it cannot find and the mod refuses to start, with no way back
+    except reinstalling. That is exactly what a partial extraction produces -
+    drop in the entry, miss lib/akacross, and every shared module is gone. It
+    is also what a single-file updater produces the first time a mod stops
+    being a single file, which is how hud met it.
+
+    WHY IT CANNOT USE THE REST OF THIS FILE
+
+    It runs BEFORE the caller's first require(), because the point is to repair
+    the very files require() is about to look for - so it uses nothing but
+    MoonLoader natives. It cannot go through Installer:download either: that
+    validates with deps.validate, and deps.lua is itself one of the files a
+    broken install may be missing. The caller reaches this function through a
+    pcall'd require and skips healing entirely when that fails, which is the
+    honest answer - a healer that is itself absent cannot restore itself.
+
+    RELOAD RATHER THAN CONTINUE. An entry builds its config tables, its window
+    registry and its keybinds at load time, so there is no seam to resume from
+    once the files arrive.
+
+    LOOP GUARD. A reload after a download that fixed nothing would cycle
+    forever. The marker records what was attempted; if the same files are still
+    missing on the next pass, the mod reports and stays down.
+
+    cfg:
+        label         REQUIRED  short tag for the log lines, e.g. 'HUD'
+        files         REQUIRED  relative paths under libDir, forward slashes
+        baseUrl       REQUIRED  where a relative path is fetched from
+        libDir        defaults to <working dir>\lib\
+        markerDir     REQUIRED  a directory this mod owns, for the loop guard
+        reinstallUrl  printed when the guard trips
+        reload        REQUIRED  function that reloads the calling script
+        log           defaults to print
+]]
+function deps.selfHeal(cfg)
+    assert(cfg and cfg.label and cfg.files and cfg.baseUrl and cfg.markerDir and cfg.reload,
+           'akacross.deps.selfHeal: label, files, baseUrl, markerDir and reload are required')
+
+    local log = cfg.log or print
+    local function say(fmt, ...)
+        log(('[%s] ' .. fmt):format(cfg.label, ...))
+    end
+
+    --[[
+        Nothing to repair WITH means nothing to repair.
+
+        The healer needs createDirectory, downloadUrlToFile and
+        lua_thread.create, and the last is the cheapest to test for because it
+        is the only one that has to be a TABLE. Outside the game - the host
+        test suites load whole entry chunks under stubbed natives on Linux -
+        the backslash paths below would report every file missing and the
+        download would have nowhere to go.
+    ]]
+    if type(lua_thread) ~= 'table' or type(downloadUrlToFile) ~= 'function' then
+        return false
+    end
+
+    local libDir = cfg.libDir or (getWorkingDirectory() .. '\\lib\\')
+    local marker = cfg.markerDir .. '\\.selfheal'
+
+    local function pathFor(rel) return libDir .. rel:gsub('/', '\\') end
+
+    local missing = {}
+    for _, rel in ipairs(cfg.files) do
+        local f = io.open(pathFor(rel), 'rb')
+        if f then
+            local head = f:read(16)
+            f:close()
+            if not head or #head == 0 then missing[#missing + 1] = rel end
+        else
+            missing[#missing + 1] = rel
+        end
+    end
+    if #missing == 0 then return false end
+
+    local want = table.concat(missing, ',')
+    local mf = io.open(marker, 'rb')
+    local prev = mf and mf:read('*a') or nil
+    if mf then mf:close() end
+    if prev == want then
+        say('%d file(s) still missing after a repair attempt - not retrying:', #missing)
+        for _, rel in ipairs(missing) do log('       lib/' .. rel) end
+        if cfg.reinstallUrl then say('reinstall from %s', cfg.reinstallUrl) end
+        os.remove(marker)
+        return false
+    end
+
+    createDirectory(cfg.markerDir)
+    mf = io.open(marker, 'wb')
+    if mf then mf:write(want); mf:close() end
+
+    say('%d file(s) missing from lib/ - repairing from the release repo', #missing)
+
+    local done, total = 0, #missing
+    for _, rel in ipairs(missing) do
+        local path = pathFor(rel)
+        local dir = path:match('^(.*)\\[^\\]+$')
+        if dir then createDirectory(dir) end
+        downloadUrlToFile(cfg.baseUrl .. rel, path, function(_, status)
+            if status == 6 then done = done + 1 end
+        end)
+    end
+
+    lua_thread.create(function()
+        local waited = 0
+        while done < total and waited < 60000 do wait(250); waited = waited + 250 end
+        wait(500)  -- settle: status 6 fires before the handle closes
+
+        local bad = {}
+        for _, rel in ipairs(missing) do
+            local path = pathFor(rel)
+            local ok = false
+            local f = io.open(path, 'rb')
+            if f then
+                local head = f:read(256) or ''
+                f:close()
+                -- a 404 page is valid text and would otherwise install happily
+                ok = #head > 0 and not head:find('^%s*<') and loadfile(path) ~= nil
+            end
+            if not ok then os.remove(path); bad[#bad + 1] = rel end
+        end
+
+        if #bad > 0 then
+            say('repair failed for %d file(s); check your connection', #bad)
+            for _, rel in ipairs(bad) do log('       lib/' .. rel) end
+            return
+        end
+        os.remove(marker)
+        say('repaired - reloading')
+        cfg.reload()
+    end)
+    return true
 end
 
 return deps

@@ -372,6 +372,84 @@ Each step verifiable in-game before the next, per the working rules.
    `extras` case, or a self-heal need. Below that, a bare `require` is the
    smaller and more honest thing.
 
+   **`hud` is ported (1.4.37)** under exactly that rule: fourteen
+   dependencies, an optional one (`fAwesome6`) and an `extras` case
+   (`moonloader.download_status`). It uses `globals = true`, because a
+   single-file script with hundreds of use sites consumes its modules as bare
+   globals - which is what its hand-written `_G[dep.var] = module` pass did.
+   The port also changed a behaviour worth naming: the old loader recorded a
+   missing module and carried on into a script that could not work, so a
+   missing `mimgui` surfaced as "attempt to index a nil value" near the menu
+   rather than as its own name.
+
+   Its self-updater takes tier 1's `deps.validate` / `deps.installFile`, the
+   same way `reports` does. It used to download straight over the live
+   `hud.lua`, so a truncated transfer or a 404 page replaced a working install
+   with rubbish and the reload then failed on a file the user had no copy of.
+   It stages to a `.new`, checks the bytes PARSE, and only then installs.
+
+   It also takes `akacross.textdraw`, `akacross.scale` and `akacross.cursor`.
+   The textdraw one is the largest single win in that script, and worth
+   recording as that module's second real customer: `hud` swept **0..4000** to
+   re-apply its HZG overrides and **0..3000** to read the turf colour, the
+   second of those on every HUD tick with a `break` that never fires on a
+   server with no turf textdraw. Bounding both to `MAX_ID` and remembering the
+   matched slots took a settings-slider drag from ~4,001 existence checks per
+   frame to 2, and the per-tick turf scan from up to 3,001 to one.
+
+   **What `hud` deliberately does NOT take:** `downloads` (it is built on
+   `lanes`, and pulling `lanes.lua` + `core.dll` into a script that uses the
+   plain `downloadUrlToFile` native for a one-shot icon fetch costs more than
+   the 29 lines it would replace); `style` (its theme is a different design,
+   not a copy that drifted); `window` (its two windows are plain `imgui.Begin`
+   with no custom chrome, so the registry would be a redesign, not a port);
+   `config` (it switches between arbitrary config FILES at runtime, which the
+   named-registry model does not express); and `claims` (a `badge.render`
+   claim would correctly stop hud's Badge row drawing whenever `badge.lua` is
+   loaded - but that silently removes a row the user configured, so it wants
+   asking about rather than assuming).
+
+   **`config` was on that list and came off it (1.4.37).** The objection was
+   that `hud` picks its config FILE at runtime while a Set maps one name to one
+   filename - which is true, and the answer is to re-open the Set on a switch
+   rather than to keep a private JSON layer. Two things did NOT move and are
+   worth naming, because they are the parts a registry cannot own:
+
+   - **Reset.** cjc snapshots a table on first load to implement
+     `cfg("reset")`, so after a file switch its idea of "the defaults" is the
+     previous file's contents. The mod keeps its own defaults table and writes
+     from that.
+   - **Pruning.** cjc MERGES, which is right for adding a field in a later
+     version and wrong for removing one. The mod's `applyDefaults` drops keys
+     the defaults no longer have, which is what lets a converted v1 file's dead
+     arrays disappear instead of living in the table forever.
+
+   The clear hook earned its keep immediately: `anchors` is a LIST, and a saved
+   three-entry list merged over a six-entry default leaves the last three
+   defaults behind, so deleting an anchor would never stick.
+
+   **cjc CANNOT READ A FILE IT DID NOT WRITE, and that is worth knowing before
+   the next mod moves onto `config`.** cjc encodes every scalar as
+   `["number", 2]` / `["boolean", true]`. Handed a plain JSON file - which is
+   what a hand-written saver produces - its merge skips every bare scalar with
+   `CarboneumJsonConfig(load): weird shit happens..` (144 of those in one hud
+   load), and for a bare ARRAY it assigns element **[2]**, so
+   `"sizex":[130,130,130,130,130,115,22]` arrives as the number `130` and
+   `"pos":[{...},{...}]` arrives as a list of empty tables. It does not fail;
+   it quietly produces wrong data.
+
+   So **a move onto `config` is not a migration path for the old file** - the
+   old data is destroyed on the way in. `hud` gates on a schema `version` read
+   from the RAW BYTES before cjc sees them, and renames anything older to
+   `.v1.bak`. A mod that wants to carry its old config forward has to read it
+   with a plain JSON decoder FIRST, convert, and only then hand the result to
+   the Set.
+
+   The version has to come off the file, not the table: `hud`'s first attempt
+   applied its defaults (which carry the current version) and then merged the
+   file over them, so the check read its own answer and the migration never
+   ran once.
+
    **`badge` crossed that line in 0.4.0 and is now ported.** Moving its menu to
    mimgui took it from two dependencies to twelve - `config`, `scale`, `style`,
    `window`, `cursor`, `interface`, `imgui_funcs` on top of mimgui itself - plus

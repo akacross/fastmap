@@ -1,6 +1,6 @@
 script_name("fastmap")
 script_description("Full-screen world map, minimap and a path-node GPS router.")
-script_version("0.1.3")
+script_version("0.1.4")
 script_authors("akacross")
 script_url("https://akacross.net/")
 
@@ -28,6 +28,13 @@ local thisScriptRef = thisScript()
 local scriptName    = thisScriptRef.name
 local scriptVersion = thisScriptRef.version
 local shortName     = "fm"
+
+-- Exit gate. Set true in onScriptTerminate so the OnFrame draw callback stops
+-- before the D3D teardown. docs/CRASH_ANALYSIS.md step 0 (the #7/#8/#9 family):
+-- the fault fires on a plain /q quit, drawing into a device that is being
+-- released, so a renderer that keeps running through teardown is the exposure.
+-- carbCrosshair.lua:824 is the reference implementation.
+local terminating = false
 
 -- ---------------------------------------------------------------------------
 -- Dependencies
@@ -111,87 +118,70 @@ local OWN_FILES = {
     file records what was attempted; if the same files are still missing on the
     next pass, the mod reports and stays down instead of cycling.
 ]]
-local function selfHeal()
-    local libDir = getWorkingDirectory() .. '\\lib\\'
-    local marker = getWorkingDirectory() .. '\\config\\fastmap\\.selfheal'
-
-    local missing = {}
-    for _, rel in ipairs(OWN_FILES) do
-        local path = libDir .. rel:gsub('/', '\\')
-        local f = io.open(path, 'rb')
-        if f then
-            local head = f:read(16)
-            f:close()
-            if not head or #head == 0 then missing[#missing + 1] = rel end
-        else
-            missing[#missing + 1] = rel
-        end
-    end
-    if #missing == 0 then return false end
-
-    -- Already tried this exact set and they are still missing: stop.
-    local want = table.concat(missing, ',')
-    local mf = io.open(marker, 'rb')
-    local prev = mf and mf:read('*a') or nil
-    if mf then mf:close() end
-    if prev == want then
-        print(("[FM] %d file(s) still missing after a repair attempt - not retrying:")
-            :format(#missing))
-        for _, rel in ipairs(missing) do print("      lib/" .. rel) end
-        print("[FM] reinstall from https://gitlab.com/akacross/fastmap/-/releases")
-        os.remove(marker)
+-- BOOTSTRAP: fetch the healer itself, if the healer is what is missing.
+-- deps.selfHeal repairs lib/, and it lives in lib/akacross/deps.lua, so it is
+-- the one file it cannot restore - and it is exactly the file a partial
+-- extraction drops. Twelve lines of natives, then reload. This is the only
+-- part that cannot be shared, because it is what makes the shared thing
+-- loadable. See lib/akacross/deps.lua.
+local function bootstrapDeps()
+    if type(lua_thread) ~= 'table' or type(downloadUrlToFile) ~= 'function' then
         return false
     end
-
-    createDirectory(getWorkingDirectory() .. '\\config')
-    createDirectory(getWorkingDirectory() .. '\\config\\fastmap')
-    mf = io.open(marker, 'wb')
-    if mf then mf:write(want); mf:close() end
-
-    print(("[FM] %d file(s) missing from lib/ - repairing from the release repo")
-        :format(#missing))
-
-    local done, total = 0, #missing
-    for _, rel in ipairs(missing) do
-        local path = libDir .. rel:gsub('/', '\\')
-        local dir = path:match('^(.*)\\[^\\]+$')
-        if dir then createDirectory(dir) end
-        downloadUrlToFile(LIB_URL .. rel, path, function(_, status)
-            if status == 6 then done = done + 1 end
-        end)
+    local path = getWorkingDirectory() .. '\\lib\\akacross\\deps.lua'
+    local probe = io.open(path, 'rb')
+    if probe then
+        local head = probe:read(16)
+        probe:close()
+        if head and #head > 0 then return false end
     end
 
-    lua_thread.create(function()
-        local waited = 0
-        while done < total and waited < 60000 do wait(250); waited = waited + 250 end
-        wait(500)  -- settle: MoonLoader fires status 6 before the handle closes
-
-        local bad = {}
-        for _, rel in ipairs(missing) do
-            local path = libDir .. rel:gsub('/', '\\')
-            local ok = false
-            local f = io.open(path, 'rb')
-            if f then
-                local head = f:read(256) or ''
-                f:close()
-                -- a 404 arrives as an HTML page that would happily save as .lua
-                ok = #head > 0 and not head:find('^%s*<') and loadfile(path) ~= nil
-            end
-            if not ok then os.remove(path); bad[#bad + 1] = rel end
+    print('[' .. 'FM' .. '] lib/akacross/deps.lua is missing - fetching it, then repairing the rest')
+    createDirectory(getWorkingDirectory() .. '\\lib')
+    createDirectory(getWorkingDirectory() .. '\\lib\\akacross')
+    downloadUrlToFile(LIB_URL .. 'akacross/deps.lua', path, function(_, status)
+        -- Reload rather than continue: everything below this point has already
+        -- decided deps is absent.
+        if status == 6 then
+            lua_thread.create(function()
+                wait(750)   -- settle: status 6 fires before the handle closes
+                if loadfile(path) then thisScriptRef:reload() end
+            end)
         end
-
-        if #bad > 0 then
-            print(("[FM] repair failed for %d file(s); check your connection"):format(#bad))
-            for _, rel in ipairs(bad) do print("      lib/" .. rel) end
-            return
-        end
-        os.remove(marker)
-        print("[FM] repaired - reloading")
-        thisScriptRef:reload()
     end)
     return true
 end
 
+if bootstrapDeps() then
+    function main() wait(-1) end
+    return
+end
+
+--[[
+    SELF-HEAL, through akacross.deps.
+
+    This was ~80 lines here, and the same ~80 lines in four other entries. The
+    implementation is deps.selfHeal now; what stays is the only part that was
+    ever per-mod - which files, from where, and where to put the loop-guard
+    marker.
+
+    SOFT-REQUIRED, and it has to be: deps.lua is itself one of the files a
+    broken install may be missing, so a healer that cannot be loaded simply
+    does not run. That is the honest answer rather than a fallback copy, which
+    is what the five copies were.
+]]
+local function selfHeal()
+    local okHeal, healer = pcall(require, 'akacross.deps')
+    if not (okHeal and type(healer) == 'table' and healer.selfHeal) then return false end
+    return healer.selfHeal{
+        label        = 'FM',
+        files        = OWN_FILES,
+        baseUrl      = LIB_URL,
+        markerDir    = getWorkingDirectory() .. '\\config\\fastmap',
+        reinstallUrl = 'https://gitlab.com/akacross/fastmap/-/releases',
+        reload       = function() thisScriptRef:reload() end,
+    }
+end
 if selfHeal() then
     -- Downloading. Park this instance; the reload above starts a clean one.
     function main() wait(-1) end
@@ -295,10 +285,14 @@ Files = {
 
 -- autobind.utils owns the real one; this is the same two lines, so the mod does
 -- not depend on the script it was split from.
-function formattedAddChatMessage(message, color)
-    if not isSampAvailable() then return end
-    sampAddChatMessage(("{%06x}[%s]{FFFFFF} %s"):format(color or 0xC8C8C8, scriptName, message), -1)
-end
+--[[
+    The chat tag.
+
+    `formattedAddChatMessage` used to be written out here, and identically in
+    four other entries - the shared runtime owns it now (akacross.functions).
+    All this does is tell it which name to print.
+]]
+setChatTag(scriptName)
 
 -- gps and the texture loader both call this. Kept global and cheap: gps guards
 -- it with a type check, so a missing one would be silent rather than fatal.
@@ -1194,6 +1188,87 @@ windows:add('FastMap', menu.FastMap)
 -- to the screen, each tab's body in its own scrolling child, and the footer
 -- OUTSIDE that child so Save/Close are always on screen no matter how far a
 -- panel scrolls.
+-- ---------------------------------------------------------------------------
+-- The status card
+-- ---------------------------------------------------------------------------
+--[[
+    What the window is configuring, live, at the top of it - the pattern autofps
+    settled on and akacross.style.card now carries for every mod here.
+
+    The fact this mod needs surfaced is the ATLASES. They are a 39 MB download
+    that happens once, in the background, and until it lands the map draws
+    nothing - which from the settings panel is indistinguishable from the map
+    being switched off, from another script owning the claim, or from
+    overlaysAllowed() being false because the chat is hidden. Four causes, one
+    symptom, and no way to tell them apart before this.
+
+    Every string is cached on the value that decides it. style.card calls these
+    once per frame.
+]]
+local styleM = require('akacross.style')
+
+local cardCache = {onFor = nil, on = '', miniFor = nil, mini = '', statusFor = nil, status = ''}
+
+local function cardTitle()
+    local on = FastMap.Enable[0]
+    if cardCache.onFor ~= on then
+        cardCache.onFor = on
+        cardCache.on = on and 'FAST MAP ON' or 'FAST MAP OFF'
+    end
+    return cardCache.on
+end
+
+--- The mini map runs independently of the full map, so its state is its own
+--- fact rather than a detail of the line below.
+local function cardRight()
+    local on = FastMap.MiniMapEnable[0]
+    if cardCache.miniFor ~= on then
+        cardCache.miniFor = on
+        cardCache.mini = on and 'mini map on' or 'mini map off'
+    end
+    return cardCache.mini
+end
+
+--- The most disabling reason wins. Missing atlases come FIRST because they are
+--- the only one the user cannot fix from this window.
+local function cardStatus()
+    local taken = claimsM and claimsM.deferring('map.render') or nil
+    local haveMap = safeToCreateTextures.map[0]
+    local haveIcons = safeToCreateTextures.mapIcons[0]
+    local key = taken
+        or (not haveMap and 'nomap')
+        or (not haveIcons and 'noicons')
+        or (not (FastMap.Enable[0] or FastMap.MiniMapEnable[0]) and 'off')
+        or (not overlaysAllowed() and 'hidden')
+        or 'ready'
+
+    if cardCache.statusFor ~= key then
+        cardCache.statusFor = key
+        if taken then
+            cardCache.status = ('%s owns the map; this copy is standing down'):format(taken)
+        elseif key == 'nomap' then
+            cardCache.status = 'Map atlas not downloaded yet - the map will not draw'
+        elseif key == 'noicons' then
+            cardCache.status = 'Icon atlas not downloaded yet - blips will not draw'
+        elseif key == 'off' then
+            cardCache.status = 'Both maps are switched off'
+        elseif key == 'hidden' then
+            cardCache.status = 'Overlays are suppressed right now (HUD hidden, or F10 held)'
+        else
+            cardCache.status = 'Atlases loaded'
+        end
+    end
+    return cardCache.status
+end
+
+local CARD = {
+    title = cardTitle,
+    right = cardRight,
+    status = cardStatus,
+    tooltip = 'Click to show or hide the full map.',
+    onClick = function() FastMap.Enable[0] = not FastMap.Enable[0] end,
+}
+
 local SETTINGS_DESIGN = {w = 760, h = 580}
 local FOOTER_H = 34   -- design px reserved below the tab bodies
 
@@ -1247,6 +1322,8 @@ windows:add('Fast Map Settings', {
         scaleM.clampToScreen(size, 0.92)
     end,
     draw = function()
+        styleM.card(CARD)
+
         if imgui.BeginTabBar("##fmTabs") then
             -- A tab per map. They share no settings any more, so one tab meant
             -- the mini map's half sat permanently below the fold of a scroll it
@@ -1357,7 +1434,7 @@ fastmapM.fastmapIconSizesUpdate("MiniMap")
 -- THREE arguments: (cond, beforeFrame, draw). The atlas rebuild belongs in the
 -- before-frame hook, which runs before NewFrame; doing it in the draw callback
 -- faults inside cimguidx9.dll.
-local mainFrame = imgui.OnFrame(function() return true end,
+local mainFrame = imgui.OnFrame(function() return not terminating end,
 function()
     if uiScaleDirty then
         uiScaleDirty = false
@@ -1495,6 +1572,7 @@ end
 -- World-space route layer
 -- ---------------------------------------------------------------------------
 function onD3DPresent()
+    if terminating then return end
     if not owns('gps.route') then return end
     local ok, err = pcall(gpsM.drawWorld)
     if not ok then
@@ -1693,12 +1771,12 @@ function main()
         dispatch(fmVerbs, fmOrder, cmd, params, fmFallback)
     end
 
-    sampRegisterChatCommand("gps",     function(p) gpsCommand("gps", p) end)
+    sampRegisterChatCommand("fgps",     function(p) gpsCommand("fgps", p) end)
     sampRegisterChatCommand("route",   function(p) gpsCommand("route", p) end)
     sampRegisterChatCommand("fastmap", function(p) fastmapCommand("fastmap", p) end)
     sampRegisterChatCommand("fm",      function(p) fastmapCommand("fm", p) end)
 
-    print(("[%s] ready - /gps and /fastmap (both take `help`)"):format(shortName:upper()))
+    print(("[%s] ready - /fgps and /fastmap (both take `help`)"):format(shortName:upper()))
 
     --[[
         Post-connect init, in its own thread so the main loop (texture pump,
@@ -1786,6 +1864,9 @@ end
 -- ---------------------------------------------------------------------------
 function onScriptTerminate(scr, quitGame)
     if scr == thisScriptRef then
+        -- Close the exit gate first: everything below can yield or fault,
+        -- and the renderer must not still be drawing while it does.
+        terminating = true
         -- the radar is game state, not ours: never leave it hidden
         pcall(function() displayRadar(true) end)
         pcall(function() cfg:save() end)

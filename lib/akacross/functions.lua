@@ -1,5 +1,5 @@
 local extra_funcs = {}
-extra_funcs._VERSION = '0.0.4'
+extra_funcs._VERSION = '0.1.0'
 extra_funcs.__index = extra_funcs
 
 setmetatable(extra_funcs, { __index = _G })
@@ -684,6 +684,55 @@ function configureReconnect(tbl)
         end
     end
     return reconnect.config
+end
+
+--[[
+    formattedAddChatMessage(message, color)
+
+    "[<script>] <message>", tagged and coloured, in every mod's own voice.
+
+    SIX COPIES OF THIS EXISTED - driving, wanted, vstorage, fastmap, autofps
+    and hud each defined it at the top of the entry, and four were
+    byte-identical. hud's was the odd one out and was subtly wrong:
+
+        function formattedAddChatMessage(string, color)
+            sampAddChatMessage(string.format("...", firstToUpper(scriptName), string), color)
+
+    The parameter is named `string`, which shadows the standard library inside
+    the function. It happens to work - indexing a Lua string with `.format`
+    reaches the same function through the string metatable - but it also meant
+    hud passed `color` as sampAddChatMessage's colour argument while the other
+    five embedded it as a {RRGGBB} tag and always passed -1. Two different
+    behaviours from one name.
+
+    The tag form wins, because it is what five of the six did and it survives
+    being concatenated into a longer line.
+
+    The script name comes from setChatTag(), called once at startup. Without it
+    the tag falls back to the running script's own name, so a mod that forgets
+    to call it gets something sensible rather than "[nil]".
+]]
+local chatTag = nil
+
+function setChatTag(name)
+    chatTag = name and tostring(name) or nil
+    return chatTag
+end
+
+function chatTagName()
+    if chatTag then return chatTag end
+    local ok, this = pcall(thisScript)
+    return (ok and this and this.name) or 'script'
+end
+
+function formattedAddChatMessage(message, color)
+    -- Guarded: a mod that reports something during startup can reach this
+    -- before the chat exists, and sampAddChatMessage faults rather than
+    -- no-opping when it does.
+    if type(isSampAvailable) == 'function' and not isSampAvailable() then return end
+    sampAddChatMessage(
+        ("{%06x}[%s]{FFFFFF} %s"):format(color or 0xC8C8C8, chatTagName(), tostring(message)),
+        -1)
 end
 
 function extra_funcs.install_globals(t)

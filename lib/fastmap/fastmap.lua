@@ -5,11 +5,19 @@
     De-globalized: every function here is module-local; the entry reaches
     the public surface through the returned M table (renderMap,
     fastmapIconSizesUpdate). Shared map state (customMapData, FastMap,
-    baseSize, menu, imguiTextures, ...) still lives in autobind.lua as
-    globals and is read at call time.
+    baseSize, menu, imguiTextures, ...) still lives in the entry as globals
+    and is read at call time.
+
+    `imgui` is NOT one of those. Under autobind it was: autobind.lua:759 does
+    `_G[dep.var] = mod`, so every dependency was a global and this file's 193
+    bare `imgui` reads resolved. The standalone entry binds it as a local
+    instead, and this file arrived here as a pure rename - so it must require
+    mimgui itself. Requiring it at the top is safe (a leaf, and a cache hit by
+    the time this module loads), and it is what fastmap.settings already does.
 ]]
 
 local ffi = require('ffi')
+local imgui = require('mimgui')
 
 local M = { _VERSION = '0.3.0' }
 
