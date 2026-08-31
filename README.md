@@ -57,6 +57,8 @@ modifiers accumulate, the first non-modifier ends the chord, ESC cancels.
 `/fastmap` opens the window: **Full Map**, **Mini Map**, **GPS**, **Keybinds**
 and **Interface** tabs.
 
+![The settings window on the GPS tab](media/settings.png)
+
 The two maps share no settings - icon scale, edge icons, border, padding, zoom,
 colour and the per-marker sizes all exist twice, once per map, because a marker
 readable on a 350px mini map is a blob on the full map. The one genuinely shared
