@@ -6,6 +6,8 @@ path-node GPS router. A MoonLoader script for GTA San Andreas / SA-MP.
 Extracted from [autobind](https://gitlab.com/akacross/autobind); it runs
 standalone and requires nothing from it.
 
+![The full-screen map, with a GPS route from the player to a destination](media/map.png)
+
 ## Install
 
 Drop the archive's contents into your `moonloader` folder, keeping the tree:
