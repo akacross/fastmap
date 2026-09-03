@@ -12,6 +12,9 @@ implemented yet.
 
 ---
 
+**Every script in the folder, with what it is and where its doc lives:
+[MODS.md](MODS.md).**
+
 ## 1. Measured footprint today
 
 ### 1.1 autobind's dependency manager
@@ -106,7 +109,7 @@ One shared module replacing all three loaders. Tiered, so a 88-line script like
 
 ### 3.1 Tier 0 - resolve only  [IMPLEMENTED]
 
-[lib/akacross/deps.lua](../lib/akacross/deps.lua) `_VERSION 0.1.0`, 165 lines.
+[lib/akacross/deps.lua](../lib/akacross/deps.lua) `_VERSION 0.1.0`, 666 lines.
 
 ```lua
 local deps = require('akacross.deps')
@@ -298,11 +301,45 @@ mechanism that closes it.
 | 5 | Duplicate keybind: autobind's `FastMap` bind on VK_M and a standalone fastmap both firing | **Claims**, section 5. |
 | 6 | Both mods drawing the map in `onD3DPresent` -> double-draw | **Claims**, section 5. Must gate the *render hook*, not just the config flag. |
 | 7 | Cursor / input / player-lock | **Already solved** by `akacross.cursor`. No change. |
+| 7a | Escape opening the game's pause menu behind an open mod menu | **Already solved** by `akacross.window`, section 5a. Each mod used to answer this for itself, or not at all. |
 | 8 | Two mods loading the same 20 MB texture atlas twice | **Owner-of-record** claim + the loser reads through `script.find`-gated lazy load, or simply accepts the cost. Measure before optimising. |
 | 9 | `config/signature_cache.lua` written by whichever script inits the scanner first | Out of scope - belongs to `lib/signature_scanner`, flagged in MANIFEST section 7. |
 
 Note that 4, 5, 6 and 8 are all the same shape: *exactly one live script should
 own resource X*. That is one mechanism, not four.
+
+---
+
+## 5a. `akacross.window` - one answer for Escape
+
+Not a cross-script conflict like the rest of section 4 - each script gets its
+own Escape - but the same *drift* problem the window registry itself was built
+for. Every mod with a menu needs Escape to close it rather than open GTA's pause
+screen, and before the registry owned it the tally was: autofps, autologin,
+autobind, hud and reports each with their own copy, and driving, wanted,
+vstorage, fastmap, scriptHelper and admintools with nothing. Five
+implementations, six gaps, and the five did not agree - only autobind checked
+the lParam scan code, none of them checked whether chat had the key first.
+
+`akacross.window` 0.2.0 owns it. The API is in
+[API.md](API.md#akacrosswindow-requireakacrosswindow); the design decision worth
+recording here is **how a window declares that Escape applies to it**, because
+it is what let six mods gain the feature without annotating a single window:
+
+> A window takes Escape when it holds the cursor.
+
+Every window already had to declare that for `akacross.cursor` - `allowCursor`
+is what separates a menu from a click-through overlay - so the fact was already
+in the registry and nobody had to restate it. Windows that need something else
+say so with `escape` (opt in or out, or a predicate) and `onEscape` (do
+something other than close). Exactly one window in the tree uses the latter: the
+reports queue overlay, which is interactive only while armed and where Escape
+should leave the mode rather than hide the queue.
+
+Two mods keep their own implementation, deliberately: **autofps** and
+**autologin**. Neither uses the registry, both work, and autofps's dependency
+list is hard-fail - adding `akacross.window` to it would make an autofps-only
+install newly dependent on a file it never needed.
 
 ---
 
@@ -408,6 +445,58 @@ Each step verifiable in-game before the next, per the working rules.
    claim would correctly stop hud's Badge row drawing whenever `badge.lua` is
    loaded - but that silently removes a row the user configured, so it wants
    asking about rather than assuming).
+
+   *Most of that list has since been taken:* `style`, `window`, `keybinds`,
+   `interface`, `functions`, `player` and `updater` in 1.4.38, `config` in
+   1.4.37 (see below), `rp` in 1.4.39, and **`claims` in 1.4.43**. Only
+   `downloads` still stands, for the reason above.
+
+   **`claims` came off the list once the question it was waiting on was
+   answered.** The objection was that a `badge.render` claim "would correctly
+   stop hud's Badge row drawing whenever badge.lua is loaded - but that
+   silently removes a row the user configured, so it wants asking about rather
+   than assuming". Asked and answered: hud claims it at priority 10, badge.lua
+   at the default, so hud wins where both are loaded. The silent-removal
+   objection is handled rather than accepted - hud claims it **only while the
+   Badge row is enabled**, so turning the row off releases the badge to the
+   dedicated mod instead of holding it down with nothing drawing.
+
+   autobind's `FactionBadge` joined in b54 at priority **-10**, completing the
+   order `hud (10) > badge (0) > autobind (-10)`. The negative is load bearing:
+   resolution breaks a priority TIE on script name ASCENDING, so autobind at
+   the default would beat `badge` at the default on the letter A - the copy the
+   other two were extracted from silently outranking the dedicated mod. That is
+   the one non-obvious thing about this module's ordering, and
+   `lib/akacross/test/claims_test.lua` asserts both the trap and the fix.
+
+   **`badges` (0.1.0) is the colour -> faction map, per server.** Three
+   scripts drew this badge from the same fact and each carried its own table:
+   badge.lua two (one per server), hud NINE SIGNED 32-BIT INTS (`-14269954` is
+   0xFF2641FE is clr_TEAM_BLUE_COLOR is Horizon's LSPD) that were Horizon-only
+   and missing PB/MW/Prisoner, and autobind a third as factionData +
+   extraBadges. Nobody could check one against another by reading it. Keyed
+   0xRRGGBB, looked up by rp profile id, and `lookup` on an unknown profile
+   returns nil rather than falling back - the two servers disagree about what a
+   colour means (Horizon's LSPD is 0x2641FE, Paraiso's 0x2B60DE), so a guess
+   draws a confident wrong faction rather than failing visibly.
+
+   **`rp` 0.2.2 fires on the defaulted->known transition.** `state.profile`
+   is seeded with `profiles.hrp` so accessors have something to read before
+   detection, which meant detecting Horizon handed `setProfile` the table it
+   already held, `changed` was false, and `onProfile` never fired. Any mod
+   driven purely by that listener was live on Paraiso and inert on Horizon;
+   `wanted` and `vstorage` escaped only because they also select at load and
+   treat `onProfile` as a correction. hud did not, and shipped a Horizon
+   profile that never ran (1.4.39-1.4.40). Going from defaulted to KNOWN is a
+   real event and is reported as one, `wasKnown` keeping it to a single fire.
+
+   **`rp` (1.4.39) is the one taken for an answer rather than for code.** hud
+   needs "which server is this" because its server-textdraw overrides are
+   matched by letter-size signatures that differ per server, and the one signal
+   that does not depend on the draws being identified is the server NAME. It
+   takes `attach`/`onProfile`/`profileId` and nothing else - explicitly passing
+   `claims = false` so it does not take the `rp.stats` claim it would never
+   use. See [HUD.md](HUD.md#the-server-textdraws-1439).
 
    **`config` was on that list and came off it (1.4.37).** The objection was
    that `hud` picks its config FILE at runtime while a Set maps one name to one

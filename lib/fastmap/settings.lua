@@ -14,7 +14,7 @@
     autobind; the entry owns them.
 ]]
 
-local M = { _VERSION = '0.1.0' }
+local M = { _VERSION = '0.2.0' }
 
 local imgui = require('mimgui')
 local scaleM = require('akacross.scale')
@@ -146,6 +146,8 @@ local function renderFullMapSettings()
     imgui_funcs.CustomTooltip("Restore your last placed waypoint automatically when you load into the server.")
     style.toggle('Icons On Edge', 'FastMapEdgeIcons', FastMap.IconsOnEdge, 3)
     imgui_funcs.CustomTooltip("Pin markers that fall outside the view to the edge instead of letting them disappear.")
+    style.toggle('Circle', 'FastMapCircle', FastMap.Circle, 4)
+    imgui_funcs.CustomTooltip("Round the map all the way: the frame becomes the largest circle that fits, centred, with the leftover margin down the long side. Overrides Rounding.")
 
     style.labelled("Icon scale")
     if imgui.SliderFloat("##FastMapIconScale", FastMap.IconScale, 0.25, 6.0, "%.2fx") then
@@ -174,6 +176,11 @@ local function renderFullMapSettings()
     style.endLabelled()
     imgui_funcs.CustomTooltip("Thickness of the window frame only. It no longer changes icon size.")
 
+    style.labelled("Rounding")
+    imgui.SliderFloat("##FastMapRounding", FastMap.Rounding, 0.0, 48.0, "%.0f px")
+    style.endLabelled()
+    imgui_funcs.CustomTooltip("Corner radius of the full map. 0 is a square frame; Circle overrides it entirely.")
+
     style.labelled("Icon padding")
     imgui.SliderFloat("##FastMapIconPadding", FastMap.IconPadding, 0.0, 30.0, "%.0f px")
     style.endLabelled()
@@ -192,6 +199,8 @@ local function renderMiniMapSettings()
     imgui_funcs.CustomTooltip("Keep north up instead of rotating the map with your camera.")
     style.toggle('Icons On Edge', 'MiniMapEdgeIcons', FastMap.MiniMapIconsOnEdge, 3)
     imgui_funcs.CustomTooltip("Pin off-view markers to the edge of the mini map.")
+    style.toggle('Circle', 'MiniMapCircle', FastMap.MiniMapCircle, 4)
+    imgui_funcs.CustomTooltip("Round the mini map all the way: the largest circle that fits, which at the default square size is the whole widget. Overrides Rounding.")
 
     style.labelled("Icon scale")
     if imgui.SliderFloat("##MiniMapIconScale", FastMap.MiniMapIconScale, 0.25, 6.0, "%.2fx") then
@@ -224,6 +233,11 @@ local function renderMiniMapSettings()
     imgui.SliderFloat("##MiniMapBorderSize", FastMap.MiniMapBorderSize, 0.0, 30.0, "%.0f px")
     style.endLabelled()
     imgui_funcs.CustomTooltip("Thickness of the window frame only.")
+
+    style.labelled("Rounding")
+    imgui.SliderFloat("##MiniMapRounding", FastMap.MiniMapRounding, 0.0, 48.0, "%.0f px")
+    style.endLabelled()
+    imgui_funcs.CustomTooltip("Corner radius of the mini map. 0 is a square frame; Circle overrides it entirely.")
 
     style.labelled("Icon padding")
     imgui.SliderFloat("##MiniMapIconPadding", FastMap.MiniMapIconPadding, 0.0, 30.0, "%.0f px")
@@ -313,6 +327,44 @@ local function renderGpsSettings()
     imgui.SliderFloat("##GpsHeadingW", Gps.HeadingWeight, 0.0, 120.0, "%.0f units")
     style.endLabelled()
     imgui_funcs.CustomTooltip("How much a route is penalised for starting behind you, in world units. A move directly backwards costs twice this.\n20 is the game's own constant for the same decision (CPathFind::FindNodeClosestToCoorsFavourDirection).")
+
+    --[[
+        The three actions the rest of this tab is configuring. They used to sit
+        at the very bottom of one thirty-one-row GPS panel, which is to say
+        below the fold of a scroll: "Rebuild Graph" is the fix for the failure
+        the status line at the top of this same tab reports, and it could not be
+        seen at the same time as the message telling you to use it.
+    ]]
+    imgui.Separator()
+    if imgui.Button("Clear Route##GpsClearBtn") then g.clear() end
+    imgui.SameLine()
+    if imgui.Button("Route To Waypoint##GpsWpBtn") then
+        local ok, werr = g.routeToWaypoint()
+        if not ok then formattedAddChatMessage("GPS: " .. tostring(werr)) end
+    end
+    imgui.SameLine()
+    if imgui.Button("Rebuild Graph##GpsRebuildBtn") then g.rebuild() end
+    imgui_funcs.CustomTooltip("Drop the cached graph and reparse the path nodes. Do this after swapping a path mesh.")
+end
+
+--[[
+    Following the route, and noticing you have left it or arrived (0.2.0).
+
+    Split out of renderGpsSettings, which carried Routing, Recalculation and
+    Route Line in one tab - thirty-one control rows behind a scrollbar, when the
+    whole point of the tab bar above it is that no panel has to scroll. These
+    four sliders and three switches are one job: they decide when the route is
+    recomputed and when the trip is over. Nothing here changes how a route is
+    CHOSEN (that is Routing) or how it is DRAWN (that is Route Line).
+]]
+local function renderGpsTracking()
+    --[[
+        Snapping came over from the Routing tab with the split. It belongs
+        beside "Track every" rather than beside the cost model: all four are the
+        same question asked at different moments - which piece of road is this
+        point on? Routing decides what a road COSTS; nothing here does.
+    ]]
+    style.section("Snapping")
     style.labelled("Destination choices")
     imgui.SliderInt("##GpsCands", Gps.SnapCandidates, 1, 12, "%d")
     style.endLabelled()
@@ -325,6 +377,7 @@ local function renderGpsSettings()
     imgui.SliderFloat("##GpsSnapZ", Gps.SnapZTolerance, 2.0, 40.0, "%.0f units")
     style.endLabelled()
     imgui_funcs.CustomTooltip("How much height difference still counts as the same road.\nRoads stack: the elevated freeway past Idlewood sits ~14 units over the street. Without this the route would start on whichever deck happened to be nearest, ramp or no ramp.\nRaise it if you route from rooftops or multi-storey car parks.")
+
     style.section("Recalculation")
     style.labelled("Off-route at")
     imgui.SliderFloat("##GpsCorridor", Gps.CorridorWidth, 5.0, 120.0, "%.0f units")
@@ -346,6 +399,14 @@ local function renderGpsSettings()
     imgui.SameLine()
     imgui.Checkbox(string.format("Drop Waypoint %s##GpsClearWp", Gps.ClearWaypointOnArrival[0] and "On" or "Off"), Gps.ClearWaypointOnArrival)
     imgui_funcs.CustomTooltip("Remove the map waypoint when you arrive, if the route came from one.\nOtherwise a stale marker sits on the map after you have already got there.")
+end
+
+--[[
+    How the route is PAINTED: which surfaces it draws on, the line itself, and
+    what is thrown away to keep it cheap. Also split out of renderGpsSettings -
+    see renderGpsTracking above.
+]]
+local function renderGpsRouteLine()
     style.section("Route Line")
     imgui.Checkbox(string.format("Mini Map %s##GpsDrawMini", Gps.DrawMiniMap[0] and "On" or "Off"), Gps.DrawMiniMap)
     imgui.SameLine()
@@ -393,17 +454,6 @@ local function renderGpsSettings()
     editColor('##Gps Outline Color Editor', gpsOutlineClr, Gps.RouteOutlineColor, "Outline", true)
     imgui.ComboStr("##GpsUnits", Gps.Units, "Metric\0Imperial\0\0")
     imgui_funcs.CustomTooltip("Display units for distance. Everything internal stays in world units.")
-
-    imgui.Separator()
-    if imgui.Button("Clear Route##GpsClearBtn") then g.clear() end
-    imgui.SameLine()
-    if imgui.Button("Route To Waypoint##GpsWpBtn") then
-        local ok, werr = g.routeToWaypoint()
-        if not ok then formattedAddChatMessage("GPS: " .. tostring(werr)) end
-    end
-    imgui.SameLine()
-    if imgui.Button("Rebuild Graph##GpsRebuildBtn") then g.rebuild() end
-    imgui_funcs.CustomTooltip("Drop the cached graph and reparse the path nodes. Do this after swapping a path mesh.")
 end
 
 --[[
@@ -457,5 +507,7 @@ end
 M.renderFullMapSettings = renderFullMapSettings
 M.renderMiniMapSettings = renderMiniMapSettings
 M.renderGpsSettings = renderGpsSettings
+M.renderGpsTracking = renderGpsTracking
+M.renderGpsRouteLine = renderGpsRouteLine
 
 return M

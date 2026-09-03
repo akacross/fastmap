@@ -21,9 +21,10 @@ install's own data files.
 | `gps/route.lua` | Lane offsetting, pruning, progress, ETA, recalculation policy |
 | `gps/poi.lua` | Named destinations, aliases, diacritic-insensitive fuzzy matching |
 | `gps/render_map.lua` | Route drawing on FastMap/MiniMap and the 3D ribbon |
-| `gps/render_hud.lua` | The mimgui overlay |
 | `gps/config.lua` | Defaults, schema, migration |
 | `gps/test/gps_test.lua` | Host test (`luajit lib/fastmap/gps/test/gps_test.lua "<game dir>"`) |
+
+There is no `render_hud.lua` any more - see **The HUD is gone** below.
 
 `render_map.lua` is named that rather than the more obvious `render_radar.lua`
 because **the stock GTA radar is deliberately not a target**. Enabling FastMap
@@ -113,31 +114,48 @@ clean 2:1.
 over all 31,466 navi nodes: the dot product of `m_dir` with
 `attachedTo - naviPos` has a mean of 0.999 and **zero** counter-examples.
 
-So, travelling `u -> v`:
+That is geometry, and it is solid. **Which lane field is ours does not follow
+from it**, and assuming it did was a bug that survived two rewrites of this
+section. Travelling `u -> v`:
 
-- navi attached to `v` - `m_dir` runs with travel; our lanes are `m_numSameDirLanes`
-- navi attached to `u` - `m_dir` runs against travel; our lanes are `m_numOppositeDirLanes`
+- navi attached to `v` - our lanes are `m_numOppositeDirLanes`
+- navi attached to `u` - our lanes are `m_numSameDirLanes`
 
-`CPathFind::DoPathSearch`'s `sameLaneOnly` branch appears to read these two the
-other way round, and that is worth understanding rather than working around:
-**DoPathSearch searches backwards.** It seeds the open list with the target
-(`AddNodeToList(target, 0)`) and stops when it reaches the origin, so its edge
-`node -> linked` is travel `linked -> node`; the reconstruction then walks
-origin to target, which is why the OUTPUT is in travel order even though the
-search was not. Undo that flip and its test is exactly the one above. This
-router searches forwards, hence the fields appearing the other way up.
+which is what `CPathFind::DoPathSearch`'s `sameLaneOnly` branch does. An earlier
+revision of this document had it the other way up and explained the discrepancy
+away: DoPathSearch searches backwards, seeding the open list with the target, so
+its edge `node -> linked` is travel `linked -> node` - undo that flip and it
+supposedly agrees. The premise is true and the conclusion is not. DoPathSearch
+is simply right.
 
-An earlier revision of this document claimed the two genuinely disagreed and
-suggested swapping the lane fields if wrong-way legs ever appeared. That was
-wrong, and doing it would break one-way handling. Reading GTA-GPS-Redux - which
-relies on `sameLaneOnly` for exactly this and works - is what prompted the
-re-check.
+**What settles it is chirality, and nothing else can.** Swapping the two fields
+is exactly reversing every one-way link, so the graph becomes its own transpose:
+reachability is identical (measured: 83% strongly connected either way) and
+route costs merely mirror, A-to-B under one reading equalling B-to-A under the
+other. No symmetric measurement can tell the two apart. Left and right can:
 
-Cross-check that the mapping is read correctly: under it, 12,287 of 62,936
-directed links (19.5%) have zero lanes in the direction of travel - and 12,287
-is exactly `count(m_numSameDirLanes == 0) + count(m_numOppositeDirLanes == 0)`,
-which is what it has to be if each lane field governs one direction of each
-segment. The host test asserts that identity.
+| Measured over the stock graph | fields as they were read | swapped |
+|---|---:|---:|
+| Divided carriageways whose ONCOMING side is on the left | 0 of 1,800 | 1,800 of 1,800 |
+| Off-ramps leaving to the right | 0 of 24 | 25 of 25 |
+| On-ramps joining from the right | 3 of 32 | 28 of 30 |
+
+San Andreas drives on the right, so all three want the second column. The first
+column is the whole map driving on the left - a sign error, not a tendency.
+
+The damage was not limited to mislabelling one-way streets. Both carriageways of
+a divided road are in the graph, so the router did not fail, it just took the
+other one: a motorway leg came out on the far side of the median, which is how
+this was noticed. Worst case measured, a 425 m run along one carriageway routed
+as a 3.4 km loop.
+
+Two cross-checks, one of which is worthless on its own: 12,287 of 62,936
+directed links (19.5%) have zero lanes in the direction of travel, and 12,287 is
+exactly `count(m_numSameDirLanes == 0) + count(m_numOppositeDirLanes == 0)`.
+That identity has to hold if each lane field governs one direction of each
+segment - but it is symmetric, so it held just as well while the fields were the
+wrong way round. The carriageway-side count is the one with a handedness in it,
+and `gps_test` asserts it directly.
 
 ## Cost model
 
@@ -762,9 +780,14 @@ of points, tens of expansions, and no motorway detour - that is
 **Lane offsetting, visually.** Open FastMap and zoom right in on a divided road
 you are driving. The line should sit on your side of the centreline and swap
 sides when you turn around and re-route. On a one-way street it should run down
-the middle. If it is consistently on the wrong side, flip `Gps.LaneSide`; if it
-is on the wrong side only on some roads, that is the `DoPathSearch` lane-field
-disagreement above and the fix is to swap the two fields.
+the middle. If it is consistently on the wrong side, flip `Gps.LaneSide`.
+
+If it is wrong only on motorways, do not reach for `LaneSide` - that is the lane
+fields being read the wrong way up (see **Navi node orientation**), and it shows
+up as the route taking the far carriageway rather than as an offset error. Run
+`gps_test`: the carriageway-side check catches it directly, and no amount of
+route-cost or reachability testing will, because swapping those fields transposes
+the graph and every symmetric measure is blind to it.
 
 **Trailing line.** The live leg is cut at the player's projection onto the
 line, not at the vertex behind them - after pruning, a straight run is a single

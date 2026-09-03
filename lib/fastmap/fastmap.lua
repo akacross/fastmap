@@ -42,6 +42,9 @@ end
 -- the coordinate/render helpers below. Module-owned; not visible outside.
 local currentMapRotationEnabled = false
 local currentMapRotationCenterX, currentMapRotationCenterY = nil, nil
+-- Inset applied to edge-pinned markers while renderMap is on the stack, so
+-- they sit on the inner rounded frame instead of the square AABB corner.
+local currentFrameInset = 0
 
 ffi.cdef[[
     typedef int int32_t;
@@ -52,16 +55,21 @@ ffi.cdef[[
     typedef int8_t   eRadarSprite;
 
     struct tRadarTrace {
-        eBlipColour m_nColour; 
+        eBlipColour m_nColour;
         uint32_t    m_nEntityHandle;
         CVector     m_vPosition;
         uint16_t    m_nCounter;
+        uint16_t    _padCounter;
         float       m_fSphereRadius;
         uint16_t    m_nBlipSize;
-        union {
-            struct CEntryExit* m_pEntryExit;
-            uint32_t           m_EntryExitPoolInd;
-        };
+        uint16_t    _padSize;
+        /* ILP32: the game's union is a CEntryExit* / pool index, both 4 bytes.
+           A host pointer here (moondev's 64-bit LuaJIT) inflates the union to
+           8 bytes, sizeof becomes 48 instead of VALIDATE_SIZE 0x28, and every
+           trace after slot 0 is read from the wrong offset. uint32 matches
+           the in-game layout on both 32- and 64-bit; FastMap never dereferences
+           this field (SA-MP never creates interior-door blips). */
+        uint32_t    m_EntryExitPoolInd;
         eRadarSprite m_nBlipSprite;
         uint8_t      m_Flags1;
         uint8_t      m_Flags2;
@@ -261,11 +269,543 @@ local function convertImGuiMapCoordsToGameCoords(x, y, scrollX, scrollY, windowP
     return gameX, gameY
 end
 
-local function calculateEdgeOfScreen(windowPos, half, screenX, screenY)
-    local winLeft = windowPos.x
-    local winTop = windowPos.y
-    local winRight = winLeft + imgui.GetWindowWidth()
-    local winBottom = winTop + imgui.GetWindowHeight()
+-- ---------------------------------------------------------------------------
+-- Map frame shape
+--
+-- ImGui clips to rectangles and nothing else, so a window with WindowRounding
+-- draws its frame round and its content square: the tiles in each corner spill
+-- over the bite the frame takes out of it. Painting the spill over is not a
+-- fix - what belongs outside the frame is whatever is behind the window, and a
+-- draw list cannot erase - so the quads that reach the edge are cut against the
+-- frame's outline and re-emitted as triangle fans instead.
+--
+-- The border is stroked HERE rather than by ImGui, for the same reason the
+-- content is cut here: ImGui has no circular window, and its rounded rect is
+-- three chords per corner off a 12-point circle table, which reads as a polygon
+-- well before the radius reaches what the slider allows. Owning the stroke
+-- means the outline the content is cut against and the outline the border is
+-- drawn from are the same curve at whatever smoothness the shape needs, so a
+-- circle is just another outline rather than a special case. The window's own
+-- WindowBorderSize and WindowRounding are held at 0 (see fastmap.lua).
+--
+-- Three shapes come out of this: a rectangle (rounding 0), a rounded rect, and
+-- the circle inscribed in the window.
+-- ---------------------------------------------------------------------------
+-- Shapes, and how much of the outline each one is worth.
+--
+-- A chord of an n-gon of radius r sags r*(1 - cos(pi/n)) short of the curve it
+-- stands in for, so the segment count that matters is the one that keeps that
+-- sag under a fixed number of pixels - which is ImGui's own rule for the same
+-- job (ImDrawList::_CalcCircleAutoSegmentCount). What used to be here were two
+-- flat divisors, r/4 for a corner and r/6 for a circle, with a comment claiming
+-- both stayed under half a pixel. The corner did. The circle did not: r/6 put a
+-- 150 px mini map on 25 segments, a 38 px chord sagging 1.2 px, and it read as a
+-- polygon because it was one.
+local SHAPE_RECT, SHAPE_ROUND, SHAPE_CIRCLE = 0, 1, 2
+local PI = math.pi
+local WHITE_U32 = 0xFFFFFFFF
+
+-- A sixth of a pixel. Below the width of the anti-aliased edge drawn over it,
+-- so the curve stops being the thing that limits how round the circle looks.
+local ARC_MAX_ERROR = 0.15
+local MAX_CORNER_SEGS = 48
+local MAX_CIRCLE_SEGS = 196
+-- Both outline buffers take the worse of the two shapes: a full circle, or a
+-- rounded rect, whose four arcs carry MAX_CORNER_SEGS + 1 points each because
+-- outlineArc includes both of its endpoints.
+local MAX_OUTLINE = math.max(4 * (MAX_CORNER_SEGS + 1), MAX_CIRCLE_SEGS)
+
+-- Segments for a FULL circle of radius r.
+local function circleSegs(r)
+    local s = MAX_CIRCLE_SEGS
+    if r > ARC_MAX_ERROR then
+        s = math.ceil(PI / math.acos(1 - ARC_MAX_ERROR / r))
+    end
+    if s < 12 then s = 12 end
+    if s > MAX_CIRCLE_SEGS then s = MAX_CIRCLE_SEGS end
+    return s
+end
+
+-- A quarter of the same curve, so a rounded corner and a circle of equal radius
+-- are cut at the same smoothness. Clamped independently of circleSegs: these
+-- two used to share an `elseif`, where a floor above the ceiling would have won.
+local function cornerSegs(r)
+    local s = math.ceil(circleSegs(r) / 4)
+    if s < 3 then s = 3 end
+    if s > MAX_CORNER_SEGS then s = MAX_CORNER_SEGS end
+    return s
+end
+
+-- The frame of the map being drawn right now: the outline its content is cut
+-- against, the outline its border is stroked from, and the rectangles a layer
+-- we do not draw ourselves can be held inside with the scissor. renderMap
+-- fills it in before the layer passes and resets it to SHAPE_RECT after.
+--
+-- Outlines are wound clockwise in screen space (y down) - the winding
+-- AddConvexPolyFilled offsets its anti-aliasing fringe outward for, and the
+-- one the cutter's inside test assumes.
+local mapRound = {
+    shape = SHAPE_RECT,
+    x1 = 0, y1 = 0, x2 = 0, y2 = 0,
+    r = 0,                              -- corner radius, SHAPE_ROUND
+    cx = 0, cy = 0, cr = 0,             -- centre and radius, SHAPE_CIRCLE
+    -- Box the cutter can be skipped for: anything inside it is inside the
+    -- outline, so it goes straight to the plain scissor.
+    fx1 = 0, fy1 = 0, fx2 = 0, fy2 = 0,
+    n = 0, px = {}, py = {},            -- content outline
+    fn = 0,                             -- frame outline, in frameVerts
+    bandCount = 0,
+    bands = {},
+}
+for i = 1, 12 do mapRound.bands[i] = {0, 0, 0, 0} end
+
+-- The frame outline lives in Lua arrays like the content one and is copied
+-- into this on the way to AddPolyline, which wants a contiguous ImVec2*.
+local framePx, framePy = {}, {}
+local frameVerts = ffi.new('ImVec2[?]', MAX_OUTLINE)
+
+local function outlineArc(px, py, n, cx, cy, r, a0, a1, segs)
+    for i = 0, segs do
+        local a = a0 + (a1 - a0) * i / segs
+        n = n + 1
+        px[n], py[n] = cx + math.cos(a) * r, cy + math.sin(a) * r
+    end
+    return n
+end
+
+local function outlineRoundRect(px, py, x1, y1, x2, y2, r, segs)
+    if r <= 0 then
+        px[1], py[1] = x1, y1
+        px[2], py[2] = x2, y1
+        px[3], py[3] = x2, y2
+        px[4], py[4] = x1, y2
+        return 4
+    end
+    local n = outlineArc(px, py, 0, x1 + r, y1 + r, r, PI, PI * 1.5, segs)
+    n = outlineArc(px, py, n, x2 - r, y1 + r, r, PI * 1.5, PI * 2, segs)
+    n = outlineArc(px, py, n, x2 - r, y2 - r, r, 0, PI * 0.5, segs)
+    return outlineArc(px, py, n, x1 + r, y2 - r, r, PI * 0.5, PI, segs)
+end
+
+local function outlineCircle(px, py, cx, cy, r, segs)
+    for i = 1, segs do
+        local a = (i - 1) * 2 * PI / segs
+        px[i], py[i] = cx + math.cos(a) * r, cy + math.sin(a) * r
+    end
+    return segs
+end
+
+local function addBand(x1, y1, x2, y2)
+    local i = mapRound.bandCount + 1
+    if i > #mapRound.bands or x2 <= x1 or y2 <= y1 then return end
+    local b = mapRound.bands[i]
+    b[1], b[2], b[3], b[4] = x1, y1, x2, y2
+    mapRound.bandCount = i
+end
+
+-- Corner radius for the named map, clamped to half the window: past that the
+-- shape stops being a rounded rect and the slider stops meaning anything.
+-- Reads FastMap at call time (entry-owned global).
+local function mapFrameRounding(name, w, h)
+    local cfg = (name == "MiniMap") and FastMap.MiniMapRounding or FastMap.Rounding
+    local r = (cfg and cfg[0]) or 0
+    local capW, capH = w * 0.5, h * 0.5
+    if r > capW then r = capW end
+    if r > capH then r = capH end
+    if r < 0 then r = 0 end
+    return r
+end
+
+local function mapFrameCircle(name)
+    local cfg = (name == "MiniMap") and FastMap.MiniMapCircle or FastMap.Circle
+    return cfg ~= nil and cfg[0] == true
+end
+
+-- The border straddles the window edge, half in and half out, so map content
+-- starts half a border thickness inside it.
+local function mapFrameInset(_, borderSize)
+    return borderSize * 0.5
+end
+
+-- Strips of the circle, for the layers held by the scissor alone. Each takes
+-- its width from whichever of its own edges is further from the middle, so it
+-- is a subset of the shape and can never carry anything outside it.
+local function circleBands(cx, cy, r, shrink)
+    local steps = math.ceil(r / 30)
+    if steps < 3 then steps = 3 elseif steps > 5 then steps = 5 end
+    local k = steps * 2
+    for i = 0, k - 1 do
+        local yA = cy - r + 2 * r * i / k
+        local yB = cy - r + 2 * r * (i + 1) / k
+        local dy = math.max(math.abs(yA - cy), math.abs(yB - cy)) / r
+        local w = 1 - dy * dy
+        w = w > 0 and r * math.sqrt(w) * shrink or 0
+        addBand(cx - w, yA, cx + w, yB)
+    end
+end
+
+-- Strips of a rounded rect: the first spans the straight sides, the rest step
+-- down each corner. One step per 12 px of radius leaves a default corner (12
+-- to 16 px) on the single cheap strip it has always had, and only pays for
+-- more where the corner is big enough to see the staircase.
+local function roundRectBands(x1, y1, x2, y2, r, shrink)
+    addBand(x1, y1 + r, x2, y2 - r)
+    if r <= 0 then return end
+    local steps = math.ceil(r / 12)
+    if steps < 1 then steps = 1 elseif steps > 4 then steps = 4 end
+    for k = 0, steps - 1 do
+        local dTop, dBot = r * k / steps, r * (k + 1) / steps
+        -- Widest point of the strip, taken off the arc at its outer edge.
+        local h = (r - dTop) / r
+        local side = r - r * math.sqrt(math.max(0, 1 - h * h)) * shrink
+        addBand(x1 + side, y1 + dTop, x2 - side, y1 + dBot)
+        addBand(x1 + side, y2 - dBot, x2 - side, y2 - dTop)
+    end
+end
+
+-- Build the frame for a window at (x, y) sized w by h, with `inset` of border
+-- eating into it. Two concentric outlines come out of this: the content one,
+-- inset, that tiles and turfs are cut against, and the frame one, on the
+-- window edge, that the border is stroked from.
+local function buildMapRound(x, y, w, h, inset, rounding, circle)
+    -- Overlap the border by half a pixel. Without it the content's hard edge
+    -- and the stroke's anti-aliased inner edge leave a hairline of window
+    -- background between them. Never more than the inset, so a borderless map
+    -- does not grow past its own outline.
+    local bleed = inset < 0.5 and inset or 0.5
+    local pad = inset - bleed
+    local x1, y1, x2, y2 = x + pad, y + pad, x + w - pad, y + h - pad
+
+    mapRound.x1, mapRound.y1, mapRound.x2, mapRound.y2 = x1, y1, x2, y2
+    mapRound.bandCount = 0
+    mapRound.n, mapRound.fn = 0, 0
+
+    if circle then
+        -- A true circle, inscribed: the radius comes off the SHORT side, so a
+        -- window that is not square keeps a margin down its long one rather
+        -- than stretching the map into an oval. The mini map is square by
+        -- default, where the circle fills it exactly.
+        mapRound.shape = SHAPE_CIRCLE
+        local fr = (w < h and w or h) * 0.5
+        local cx, cy = x + w * 0.5, y + h * 0.5
+        local r = fr - pad
+        if r < 1 then r = 1 end
+        mapRound.cx, mapRound.cy, mapRound.cr = cx, cy, r
+        local segs = circleSegs(fr)
+        mapRound.n = outlineCircle(mapRound.px, mapRound.py, cx, cy, r, segs)
+        mapRound.fn = outlineCircle(framePx, framePy, cx, cy, fr, segs)
+        -- A polygon's inradius is its circumradius times cos(pi/segs); the
+        -- largest box inside THAT is 1/sqrt(2) of it on each axis.
+        local shrink = math.cos(PI / segs)
+        local a = r * shrink * 0.70710678
+        mapRound.fx1, mapRound.fy1, mapRound.fx2, mapRound.fy2 =
+            cx - a, cy - a, cx + a, cy + a
+        circleBands(cx, cy, r, shrink)
+        return
+    end
+
+    local r = rounding - pad
+    local capW, capH = (x2 - x1) * 0.5, (y2 - y1) * 0.5
+    if r > capW then r = capW end
+    if r > capH then r = capH end
+    if r < 0.5 then r = 0 end
+    mapRound.r = r
+    mapRound.shape = r > 0 and SHAPE_ROUND or SHAPE_RECT
+
+    local segs = cornerSegs(r)
+    mapRound.n = outlineRoundRect(mapRound.px, mapRound.py, x1, y1, x2, y2, r, segs)
+    mapRound.fn = outlineRoundRect(framePx, framePy, x, y, x + w, y + h,
+        rounding, cornerSegs(rounding))
+    roundRectBands(x1, y1, x2, y2, r, math.cos(PI / (4 * segs)))
+    -- Only the corner squares can disagree with the plain scissor; the cross
+    -- they leave behind is checked directly in roundClipNeeded.
+    mapRound.fx1, mapRound.fy1, mapRound.fx2, mapRound.fy2 = x1, y1, x2, y2
+end
+
+-- True when a box needs cutting rather than just scissoring. Rounded rects get
+-- the cross test, which is exact and lets whole rows and columns of tiles
+-- through untouched; a circle gets its inscribed box, which is coarser but
+-- there is no cheap exact answer and a mini map only ever draws a few tiles.
+local function roundClipNeeded(ax, ay, bx, by)
+    local m = mapRound
+    local s = m.shape
+    if s == SHAPE_RECT then return false end
+    if s == SHAPE_CIRCLE then
+        return not (ax >= m.fx1 and bx <= m.fx2 and ay >= m.fy1 and by <= m.fy2)
+    end
+    local r = m.r
+    if ax >= m.x1 + r and bx <= m.x2 - r then return false end
+    if ay >= m.y1 + r and by <= m.y2 - r then return false end
+    return true
+end
+
+-- Sutherland-Hodgman scratch: two sets of parallel arrays, ping-ponged one
+-- outline edge at a time. u/v ride along so a vertex created by a cut gets the
+-- texture coordinate that belongs to it (every quad here is affine, so linear
+-- interpolation is exact). Module-owned and reused - this runs per quad per
+-- frame and must not allocate.
+local clipX, clipY, clipU, clipV = {}, {}, {}, {}
+local swapX, swapY, swapU, swapV = {}, {}, {}, {}
+
+local function setClipQuad(x1, y1, u1, v1, x2, y2, u2, v2, x3, y3, u3, v3, x4, y4, u4, v4)
+    clipX[1], clipY[1], clipU[1], clipV[1] = x1, y1, u1, v1
+    clipX[2], clipY[2], clipU[2], clipV[2] = x2, y2, u2, v2
+    clipX[3], clipY[3], clipU[3], clipV[3] = x3, y3, u3, v3
+    clipX[4], clipY[4], clipU[4], clipV[4] = x4, y4, u4, v4
+    return 4
+end
+
+-- Clip the working polygon to the frame outline. Convex against convex, so the
+-- result is convex too and one triangle fan covers it. Returns the new vertex
+-- count, still in clipX/clipY/clipU/clipV; 0 means the quad missed the frame.
+local function clipToMapRound(n)
+    local m = mapRound
+    local mn = m.n
+    for e = 1, mn do
+        local ex, ey = m.px[e], m.py[e]
+        local e2 = e % mn + 1
+        local dx, dy = m.px[e2] - ex, m.py[e2] - ey
+        -- A rounded rect at exactly half the window puts two arc ends on the
+        -- same point. Skipping the zero-length edge is the whole fix: its
+        -- half-plane test would call every vertex inside anyway.
+        if dx == 0 and dy == 0 then goto continue end
+        local out = 0
+        local jx, jy, ju, jv = clipX[n], clipY[n], clipU[n], clipV[n]
+        local jd = dx * (jy - ey) - dy * (jx - ex)
+        local jIn = jd >= 0
+        for i = 1, n do
+            local ix, iy, iu, iv = clipX[i], clipY[i], clipU[i], clipV[i]
+            local id = dx * (iy - ey) - dy * (ix - ex)
+            local iIn = id >= 0
+            if iIn ~= jIn then
+                local t = jd / (jd - id)
+                out = out + 1
+                swapX[out] = jx + (ix - jx) * t
+                swapY[out] = jy + (iy - jy) * t
+                swapU[out] = ju + (iu - ju) * t
+                swapV[out] = jv + (iv - jv) * t
+            end
+            if iIn then
+                out = out + 1
+                swapX[out], swapY[out], swapU[out], swapV[out] = ix, iy, iu, iv
+            end
+            jx, jy, ju, jv, jd, jIn = ix, iy, iu, iv, id, iIn
+        end
+        clipX, swapX = swapX, clipX
+        clipY, swapY = swapY, clipY
+        clipU, swapU = swapU, clipU
+        clipV, swapV = swapV, clipV
+        n = out
+        if n < 3 then return 0 end
+        ::continue::
+    end
+    return n
+end
+
+-- Scratch vectors. Every ImDrawList entry point mimgui exposes takes ImVec2 by
+-- value, so one set can be rewritten per quad instead of allocating eight of
+-- them per tile per frame.
+local sp1, sp2, sp3, sp4 = imgui.ImVec2(0, 0), imgui.ImVec2(0, 0), imgui.ImVec2(0, 0), imgui.ImVec2(0, 0)
+local su1, su2, su3, su4 = imgui.ImVec2(0, 0), imgui.ImVec2(0, 0), imgui.ImVec2(0, 0), imgui.ImVec2(0, 0)
+local fanA, fanB, fanC = imgui.ImVec2(0, 0), imgui.ImVec2(0, 0), imgui.ImVec2(0, 0)
+local fanUA, fanUB, fanUC = imgui.ImVec2(0, 0), imgui.ImVec2(0, 0), imgui.ImVec2(0, 0)
+-- A quad cannot gain more than one vertex per outline edge, so the ceiling is
+-- 4 + MAX_OUTLINE. This is raw ffi memory with no bounds check behind it, so
+-- the emit below clamps rather than trusting that arithmetic to stay true.
+local CLIP_POINTS_MAX = MAX_OUTLINE + 8
+local clipPoints = ffi.new('ImVec2[?]', CLIP_POINTS_MAX)
+
+-- Fan the working polygon out as degenerate quads (d == c): AddImageQuad is
+-- the only textured primitive mimgui exposes, and the second triangle of each
+-- quad comes out with zero area and rasterises nothing.
+local function emitClippedImage(drawList, texture, n)
+    fanA.x, fanA.y = clipX[1], clipY[1]
+    fanUA.x, fanUA.y = clipU[1], clipV[1]
+    for i = 2, n - 1 do
+        fanB.x, fanB.y = clipX[i], clipY[i]
+        fanUB.x, fanUB.y = clipU[i], clipV[i]
+        fanC.x, fanC.y = clipX[i + 1], clipY[i + 1]
+        fanUC.x, fanUC.y = clipU[i + 1], clipV[i + 1]
+        drawList:AddImageQuad(texture, fanA, fanB, fanC, fanC,
+            fanUA, fanUB, fanUC, fanUC, WHITE_U32)
+    end
+end
+
+-- Screen-space shoelace: positive is clockwise with y pointing down, which is
+-- the winding AddConvexPolyFilled offsets its fringe outward for. Clipping
+-- preserves winding, so this only ever fires for a subject quad handed to us
+-- the other way round (a rotated gang zone past a quarter turn).
+local function emitClippedFill(drawList, n, col)
+    if n > CLIP_POINTS_MAX then n = CLIP_POINTS_MAX end
+    local area = 0
+    local jx, jy = clipX[n], clipY[n]
+    for i = 1, n do
+        local ix, iy = clipX[i], clipY[i]
+        area = area + (jx * iy - ix * jy)
+        jx, jy = ix, iy
+    end
+    if area < 0 then
+        for i = 1, n do
+            local p = clipPoints[i - 1]
+            p.x, p.y = clipX[n + 1 - i], clipY[n + 1 - i]
+        end
+    else
+        for i = 1, n do
+            local p = clipPoints[i - 1]
+            p.x, p.y = clipX[i], clipY[i]
+        end
+    end
+    drawList:AddConvexPolyFilled(clipPoints, n, col)
+end
+
+-- One map tile, axis-aligned (the fixed-north pass).
+local function drawMapTileRect(drawList, texture, x1, y1, x2, y2, u1, v1, u2, v2)
+    if roundClipNeeded(x1, y1, x2, y2) then
+        local n = clipToMapRound(setClipQuad(
+            x1, y1, u1, v1,
+            x2, y1, u2, v1,
+            x2, y2, u2, v2,
+            x1, y2, u1, v2))
+        if n >= 3 then emitClippedImage(drawList, texture, n) end
+        return
+    end
+    sp1.x, sp1.y = x1, y1
+    sp2.x, sp2.y = x2, y2
+    su1.x, su1.y = u1, v1
+    su2.x, su2.y = u2, v2
+    drawList:AddImage(texture, sp1, sp2, su1, su2, WHITE_U32)
+end
+
+-- One map tile, rotated (the MiniMap's rotate-with-camera pass).
+local function drawMapTileQuad(drawList, texture, x1, y1, x2, y2, x3, y3, x4, y4,
+        u1, v1, u2, v2, u3, v3, u4, v4)
+    if roundClipNeeded(math.min(x1, x2, x3, x4), math.min(y1, y2, y3, y4),
+                       math.max(x1, x2, x3, x4), math.max(y1, y2, y3, y4)) then
+        local n = clipToMapRound(setClipQuad(
+            x1, y1, u1, v1, x2, y2, u2, v2, x3, y3, u3, v3, x4, y4, u4, v4))
+        if n >= 3 then emitClippedImage(drawList, texture, n) end
+        return
+    end
+    sp1.x, sp1.y = x1, y1
+    sp2.x, sp2.y = x2, y2
+    sp3.x, sp3.y = x3, y3
+    sp4.x, sp4.y = x4, y4
+    su1.x, su1.y = u1, v1
+    su2.x, su2.y = u2, v2
+    su3.x, su3.y = u3, v3
+    su4.x, su4.y = u4, v4
+    drawList:AddImageQuad(texture, sp1, sp2, sp3, sp4, su1, su2, su3, su4, WHITE_U32)
+end
+
+-- One gang zone, axis-aligned.
+local function drawMapZoneRect(drawList, x1, y1, x2, y2, col)
+    if x1 > x2 then x1, x2 = x2, x1 end
+    if y1 > y2 then y1, y2 = y2, y1 end
+    if roundClipNeeded(x1, y1, x2, y2) then
+        local n = clipToMapRound(setClipQuad(
+            x1, y1, 0, 0, x2, y1, 0, 0, x2, y2, 0, 0, x1, y2, 0, 0))
+        if n >= 3 then emitClippedFill(drawList, n, col) end
+        return
+    end
+    sp1.x, sp1.y = x1, y1
+    sp2.x, sp2.y = x2, y2
+    drawList:AddRectFilled(sp1, sp2, col)
+end
+
+-- One gang zone, rotated.
+local function drawMapZoneQuad(drawList, x1, y1, x2, y2, x3, y3, x4, y4, col)
+    if roundClipNeeded(math.min(x1, x2, x3, x4), math.min(y1, y2, y3, y4),
+                       math.max(x1, x2, x3, x4), math.max(y1, y2, y3, y4)) then
+        local n = clipToMapRound(setClipQuad(
+            x1, y1, 0, 0, x2, y2, 0, 0, x3, y3, 0, 0, x4, y4, 0, 0))
+        if n >= 3 then emitClippedFill(drawList, n, col) end
+        return
+    end
+    sp1.x, sp1.y = x1, y1
+    sp2.x, sp2.y = x2, y2
+    sp3.x, sp3.y = x3, y3
+    sp4.x, sp4.y = x4, y4
+    drawList:AddTriangleFilled(sp1, sp2, sp3, col)
+    drawList:AddTriangleFilled(sp1, sp3, sp4, col)
+end
+
+-- Pull a marker's centre inside the frame. Edge pinning clamps to the content
+-- AABB, whose corners are outside any shape but a rectangle, so this walks the
+-- centre back onto the curve. The limit is the marker's half DIAGONAL, not its
+-- half width: markers are square, and the corner one presents to the curve is
+-- what would poke through. Returns the centre unchanged when it already fits.
+local HALF_DIAGONAL = 1.4143
+
+-- Is this point outside the shape? Only the circle asks - every other shape
+-- fills its window, so the scissor already answers it.
+local function outsideMapRound(cx, cy)
+    local m = mapRound
+    if m.shape ~= SHAPE_CIRCLE then return false end
+    local dx, dy = cx - m.cx, cy - m.cy
+    return dx * dx + dy * dy > m.cr * m.cr
+end
+
+local function clampToMapRound(cx, cy, half)
+    local m = mapRound
+    local s = m.shape
+    if s == SHAPE_RECT then return cx, cy end
+    if s == SHAPE_CIRCLE then
+        -- The marker's own size comes off the radius first, so what lands on
+        -- the rim is its corner rather than its centre.
+        local lim = m.cr - half * HALF_DIAGONAL
+        if lim < 1 then lim = 1 end
+        local dx, dy = cx - m.cx, cy - m.cy
+        local d = math.sqrt(dx * dx + dy * dy)
+        if d <= lim or d <= 0 then return cx, cy end
+        return m.cx + dx / d * lim, m.cy + dy / d * lim
+    end
+    local r = m.r
+    local ccx, ccy
+    if cx < m.x1 + r then ccx = m.x1 + r elseif cx > m.x2 - r then ccx = m.x2 - r else return cx, cy end
+    if cy < m.y1 + r then ccy = m.y1 + r elseif cy > m.y2 - r then ccy = m.y2 - r else return cx, cy end
+    local dx, dy = cx - ccx, cy - ccy
+    local d = math.sqrt(dx * dx + dy * dy)
+    local lim = r - half * HALF_DIAGONAL
+    if lim < 0 then lim = 0 end
+    if d <= lim or d <= 0 then return cx, cy end
+    local sc = lim / d
+    return ccx + dx * sc, ccy + dy * sc
+end
+
+-- The border. Stroked from the frame outline after the map layers and before
+-- the blips, which keeps the order ImGui gave us - blips over the border -
+-- while letting the stroke's anti-aliased inner edge cover the content's hard
+-- one. AddPolyline centres the stroke on the path, same as ImGui's own window
+-- border did, so the frame sits exactly where it always sat.
+local function drawMapFrame(drawList, name, borderSize)
+    local n = mapRound.fn
+    if borderSize <= 0 or n < 3 then return end
+    if n > MAX_OUTLINE then n = MAX_OUTLINE end
+    for i = 1, n do
+        local v = frameVerts[i - 1]
+        v.x, v.y = framePx[i], framePy[i]
+    end
+    local col = imgui.GetColorU32Vec4((name == "MiniMap")
+        and FastMap.MiniMapBorderColor or FastMap.BorderColor)
+    drawList:AddPolyline(frameVerts, n, col, true, borderSize)
+end
+
+-- `drawHalf` is the half extent of what actually gets DRAWN, when that is
+-- wider than the marker box being pinned (map icons add their padding after
+-- pinning). It only feeds the rounded-corner pull-in: the straight-edge clamps
+-- keep using `half`, so a marker still rides the frame exactly as it did.
+local function calculateEdgeOfScreen(windowPos, half, screenX, screenY, drawHalf)
+    if mapRound.shape == SHAPE_CIRCLE then
+        -- No straight sides to ray-cast against, and no AABB worth pinning to:
+        -- the rim IS the edge, so clamping onto it is the whole operation.
+        local ix, iy = clampToMapRound(screenX + half, screenY + half, drawHalf or half)
+        return ix - half, iy - half
+    end
+    local pad = currentFrameInset
+    local winLeft = windowPos.x + pad
+    local winTop = windowPos.y + pad
+    local winRight = windowPos.x + imgui.GetWindowWidth() - pad
+    local winBottom = windowPos.y + imgui.GetWindowHeight() - pad
     local centerX = screenX + half
     local centerY = screenY + half
     local inside = centerX - half >= winLeft and centerX + half <= winRight and centerY - half >= winTop and centerY + half <= winBottom
@@ -298,6 +838,10 @@ local function calculateEdgeOfScreen(windowPos, half, screenX, screenY)
                 ix = math.max(winLeft + half, math.min(centerX, winRight - half))
                 iy = math.max(winTop + half, math.min(centerY, winBottom - half))
             end
+            -- The clamps above pin to the content AABB. In a rounded corner
+            -- that lands outside the frame, so walk the centre back onto the
+            -- radius before it becomes a marker floating in the bite.
+            ix, iy = clampToMapRound(ix, iy, drawHalf or half)
             screenX = ix - half
             screenY = iy - half
             return screenX, screenY
@@ -518,37 +1062,21 @@ local function fastmapRenderMap(drawList, scrollX, scrollY, windowPos, name)
                     local p3x, p3y = rotpt(s3x, s3y)
                     local p4x, p4y = rotpt(s4x, s4y)
 
+                    local u0, v0, u1, v1
                     if rx >= M and rx < M + 12 and ry >= M and ry < M + 12 then
                         local c = rx - M
                         local r = ry - M
-                        local u0 = (c * baseSize[0]) / atlas_w
-                        local v0 = (r * baseSize[0]) / atlas_h
-                        local u1 = ((c + 1) * baseSize[0]) / atlas_w
-                        local v1 = ((r + 1) * baseSize[0]) / atlas_h
-                        drawList:AddImageQuad(
-                            texture,
-                            imgui.ImVec2(p1x, p1y),
-                            imgui.ImVec2(p2x, p2y),
-                            imgui.ImVec2(p3x, p3y),
-                            imgui.ImVec2(p4x, p4y),
-                            imgui.ImVec2(u0, v0),
-                            imgui.ImVec2(u1, v0),
-                            imgui.ImVec2(u1, v1),
-                            imgui.ImVec2(u0, v1)
-                        )
+                        u0 = (c * baseSize[0]) / atlas_w
+                        v0 = (r * baseSize[0]) / atlas_h
+                        u1 = ((c + 1) * baseSize[0]) / atlas_w
+                        v1 = ((r + 1) * baseSize[0]) / atlas_h
                     else
-                        drawList:AddImageQuad(
-                            texture,
-                            imgui.ImVec2(p1x, p1y),
-                            imgui.ImVec2(p2x, p2y),
-                            imgui.ImVec2(p3x, p3y),
-                            imgui.ImVec2(p4x, p4y),
-                            imgui.ImVec2(fastmapOceanOffsets.x, fastmapOceanOffsets.y),
-                            imgui.ImVec2(fastmapOceanOffsets.z, fastmapOceanOffsets.y),
-                            imgui.ImVec2(fastmapOceanOffsets.z, fastmapOceanOffsets.w),
-                            imgui.ImVec2(fastmapOceanOffsets.x, fastmapOceanOffsets.w)
-                        )
+                        u0, v0 = fastmapOceanOffsets.x, fastmapOceanOffsets.y
+                        u1, v1 = fastmapOceanOffsets.z, fastmapOceanOffsets.w
                     end
+                    drawMapTileQuad(drawList, texture,
+                        p1x, p1y, p2x, p2y, p3x, p3y, p4x, p4y,
+                        u0, v0, u1, v0, u1, v1, u0, v1)
                 end
             end
             return
@@ -573,29 +1101,20 @@ local function fastmapRenderMap(drawList, scrollX, scrollY, windowPos, name)
             for rx = rx_min, rx_max do
                 local sx0 = (cp0.x + rx * tSize) - scrollX + windowPos.x
                 local sy0 = (cp0.y + ry * tSize) - scrollY + windowPos.y
-                local pmin = imgui.ImVec2(sx0, sy0)
-                local pmax = imgui.ImVec2(sx0 + tSize, sy0 + tSize)
+                local u0, v0, u1, v1
                 if rx >= M and rx < M + 12 and ry >= M and ry < M + 12 then
                     local c = rx - M
                     local r = ry - M
-                    local u0 = (c * baseSize[0]) / atlas_w
-                    local v0 = (r * baseSize[0]) / atlas_h
-                    local u1 = ((c + 1) * baseSize[0]) / atlas_w
-                    local v1 = ((r + 1) * baseSize[0]) / atlas_h
-                    drawList:AddImage(
-                        texture,
-                        pmin, pmax,
-                        imgui.ImVec2(u0, v0),
-                        imgui.ImVec2(u1, v1)
-                    )
+                    u0 = (c * baseSize[0]) / atlas_w
+                    v0 = (r * baseSize[0]) / atlas_h
+                    u1 = ((c + 1) * baseSize[0]) / atlas_w
+                    v1 = ((r + 1) * baseSize[0]) / atlas_h
                 else
-                    drawList:AddImage(
-                        texture,
-                        pmin, pmax,
-                        imgui.ImVec2(fastmapOceanOffsets.x, fastmapOceanOffsets.y),
-                        imgui.ImVec2(fastmapOceanOffsets.z, fastmapOceanOffsets.w)
-                    )
+                    u0, v0 = fastmapOceanOffsets.x, fastmapOceanOffsets.y
+                    u1, v1 = fastmapOceanOffsets.z, fastmapOceanOffsets.w
                 end
+                drawMapTileRect(drawList, texture,
+                    sx0, sy0, sx0 + tSize, sy0 + tSize, u0, v0, u1, v1)
             end
         end
     end
@@ -632,19 +1151,18 @@ local function fastmapGangzones(drawList, scrollX, scrollY, windowPos, name)
                     local x3, y3 = convertGameCoordsToImGuiMapCoords(maxX, maxY, nil, nil, mapData.zoom[0])
                     local x4, y4 = convertGameCoordsToImGuiMapCoords(minX, maxY, nil, nil, mapData.zoom[0])
 
-                    local p1 = imgui.ImVec2(x1 - scrollX + windowPos.x, y1 - scrollY + windowPos.y)
-                    local p2 = imgui.ImVec2(x2 - scrollX + windowPos.x, y2 - scrollY + windowPos.y)
-                    local p3 = imgui.ImVec2(x3 - scrollX + windowPos.x, y3 - scrollY + windowPos.y)
-                    local p4 = imgui.ImVec2(x4 - scrollX + windowPos.x, y4 - scrollY + windowPos.y)
-
                     local col = imgui.GetColorU32Vec4(imgui.ImVec4(
                         currentColor.b,
                         currentColor.g,
                         currentColor.r,
                         currentColor.a
                     ))
-                    drawList:AddTriangleFilled(p1, p2, p3, col)
-                    drawList:AddTriangleFilled(p1, p3, p4, col)
+                    drawMapZoneQuad(drawList,
+                        x1 - scrollX + windowPos.x, y1 - scrollY + windowPos.y,
+                        x2 - scrollX + windowPos.x, y2 - scrollY + windowPos.y,
+                        x3 - scrollX + windowPos.x, y3 - scrollY + windowPos.y,
+                        x4 - scrollX + windowPos.x, y4 - scrollY + windowPos.y,
+                        col)
                 else
                     local x1, y1 = convertGameCoordsToImGuiMapCoords(minX, minY, nil, nil, mapData.zoom[0])
                     local x2, y2 = convertGameCoordsToImGuiMapCoords(maxX, maxY, nil, nil, mapData.zoom[0])
@@ -654,9 +1172,7 @@ local function fastmapGangzones(drawList, scrollX, scrollY, windowPos, name)
                     local screenX2 = x2 - scrollX + windowPos.x
                     local screenY2 = y2 - scrollY + windowPos.y
 
-                    drawList:AddRectFilled(
-                        imgui.ImVec2(screenX1, screenY1),
-                        imgui.ImVec2(screenX2, screenY2),
+                    drawMapZoneRect(drawList, screenX1, screenY1, screenX2, screenY2,
                         imgui.GetColorU32Vec4(imgui.ImVec4(
                             currentColor.b,
                             currentColor.g,
@@ -1032,7 +1548,13 @@ local function renderSpriteBlip(drawList, scrollX, scrollY, windowPos, name, spr
     local screenX = iconX - scrollX + windowPos.x - half
     local screenY = iconY - scrollY + windowPos.y - half
     if mapData.displayIconsOnEdge[0] then
-        screenX, screenY = calculateEdgeOfScreen(windowPos, half, screenX, screenY)
+        screenX, screenY = calculateEdgeOfScreen(windowPos, half, screenX, screenY,
+            half + borderSize / 2)
+    elseif mapRound.shape == SHAPE_CIRCLE and outsideMapRound(screenX + half, screenY + half) then
+        -- With pinning off, an off-view icon is normally cut by the scissor.
+        -- A circle leaves four corners of window inside that scissor and
+        -- outside the frame, so this is the one shape that has to say no.
+        return
     end
 
     drawList:AddImage(
@@ -1264,7 +1786,8 @@ renderCheckpoint = function(drawList, scrollX, scrollY, windowPos, name, cpX, cp
     local half = size / 2
     local checkpointScreenX = checkpointX - scrollX + windowPos.x - half
     local checkpointScreenY = checkpointY - scrollY + windowPos.y - half
-    checkpointScreenX, checkpointScreenY = calculateEdgeOfScreen(windowPos, half, checkpointScreenX, checkpointScreenY)
+    checkpointScreenX, checkpointScreenY = calculateEdgeOfScreen(windowPos, half, checkpointScreenX, checkpointScreenY,
+        half + borderSize / 2)
     local _, _, playerZ = getCharCoordinates(PLAYER_PED)
     local dz = cpZ - playerZ
     -- CRadar::DrawCoordBlip's GetHeight: above the player by more than 2m is an
@@ -1317,7 +1840,8 @@ local renderVehicle = function(drawList, scrollX, scrollY, windowPos, name, vX, 
     local half = size / 2
     local vehicleScreenX = vehicleX - scrollX + windowPos.x - half
     local vehicleScreenY = vehicleY - scrollY + windowPos.y - half
-    vehicleScreenX, vehicleScreenY = calculateEdgeOfScreen(windowPos, half, vehicleScreenX, vehicleScreenY)
+    vehicleScreenX, vehicleScreenY = calculateEdgeOfScreen(windowPos, half, vehicleScreenX, vehicleScreenY,
+        half + borderSize / 2)
     if vehicleScreenX == nil or vehicleScreenY == nil then return end
     local vehicleColor = colors.convertColor(clr_DD, true, false)
     local _, _, playerZ = getCharCoordinates(PLAYER_PED)
@@ -1372,7 +1896,8 @@ local renderPlayer = function(drawList, scrollX, scrollY, windowPos, name, pX, p
     local half = size / 2
     local playerScreenX = playerX - scrollX + windowPos.x - half
     local playerScreenY = playerY - scrollY + windowPos.y - half
-    playerScreenX, playerScreenY = calculateEdgeOfScreen(windowPos, half, playerScreenX, playerScreenY)
+    playerScreenX, playerScreenY = calculateEdgeOfScreen(windowPos, half, playerScreenX, playerScreenY,
+        half + borderSize / 2)
     if playerScreenX == nil or playerScreenY == nil then return end
     -- Alpha is the SERVER's visibility control, and it lives in the top byte of
     -- sampGetPlayerColor (0xAARRGGBB). On an RP server it sits at 00 for ordinary
@@ -1562,8 +2087,10 @@ local function fastmapCompass(drawList, scrollX, scrollY, windowPos, name)
         local left, top = calculateEdgeOfScreen(windowPos, half, x - half, y - half)
         local right = left + (half * 2)
         local bottom = top + (half * 2)
-        drawList:AddRectFilled(imgui.ImVec2(left, top), imgui.ImVec2(right, bottom), imgui.GetColorU32Vec4(imgui.ImVec4(0, 0, 0, 0.6)), borderSize)
-        drawList:AddRect(imgui.ImVec2(left, top), imgui.ImVec2(right, bottom), imgui.GetColorU32Vec4(imgui.ImVec4(1, 1, 1, 1)), 3.0, 0, borderSize)
+        local cr = math.max(borderSize, (right - left) * 0.22)
+        drawList:AddRectFilled(imgui.ImVec2(left, top), imgui.ImVec2(right, bottom), imgui.GetColorU32Vec4(imgui.ImVec4(0, 0, 0, 0.6)), cr)
+        -- nil, not 0, for rounding_corners: 0 is truthy and means "no corners".
+        drawList:AddRect(imgui.ImVec2(left, top), imgui.ImVec2(right, bottom), imgui.GetColorU32Vec4(imgui.ImVec4(1, 1, 1, 1)), cr, nil, borderSize)
         local white = imgui.GetColorU32Vec4(imgui.ImVec4(1, 1, 1, 1))
         if overlayFont then
             local ts = overlayFont:CalcTextSizeA(labelPx, 9999.0, 0.0, c.label)
@@ -1821,6 +2348,8 @@ local function renderMap(name)
         local drawList = imgui.GetWindowDrawList()
         local windowPos = imgui.GetWindowPos()
         local borderSize = menu[name].borderSize[0]
+        local inset = mapFrameInset(name, borderSize)
+        currentFrameInset = inset
         local mapX, mapY = convertGameCoordsToImGuiMapCoords(playerX, playerY, playerX, playerY, mapData.zoom[0])
 
         -- Centring runs after the zoom/drag and overrides it when it fires.
@@ -1841,15 +2370,49 @@ local function renderMap(name)
 
         setWayPointOnMap(scrollX, scrollY, windowPos, name)
 
-        drawList:PushClipRect(imgui.ImVec2(windowPos.x + (borderSize / 2), windowPos.y + (borderSize / 2)), imgui.ImVec2(windowPos.x + mapData.childSize.x - (borderSize / 2), windowPos.y + mapData.childSize.y - (borderSize / 2)), false)
+        local w, h = mapData.childSize.x, mapData.childSize.y
+        buildMapRound(windowPos.x, windowPos.y, w, h, inset,
+            mapFrameRounding(name, w, h), mapFrameCircle(name))
+
+        -- Tiles and turfs are cut to the frame outline as they are emitted, so
+        -- the scissor here only has to be their bounding box.
+        drawList:PushClipRect(
+            imgui.ImVec2(mapRound.x1, mapRound.y1),
+            imgui.ImVec2(mapRound.x2, mapRound.y2), false)
         fastmapRenderMap(drawList, scrollX, scrollY, windowPos, name)
         fastmapGangzones(drawList, scrollX, scrollY, windowPos, name)
-        -- The GPS route, inside the map clip rect: over the tiles and the
-        -- gangzones, under every blip. A shop icon you are navigating to must
-        -- never end up beneath the line pointing at it.
-        gps().renderRouteLayer(drawList, scrollX, scrollY, windowPos, name)
         drawList:PopClipRect()
-        drawList:PushClipRect(imgui.ImVec2(windowPos.x - borderSize, windowPos.y - borderSize), imgui.ImVec2(windowPos.x + mapData.childSize.x + borderSize, windowPos.y + mapData.childSize.y + borderSize), false)
+
+        -- The GPS route goes over the tiles and the gangzones and under every
+        -- blip: a shop icon you are navigating to must never end up beneath the
+        -- line pointing at it. gps builds it as one polyline of its own, so the
+        -- scissor is the only hold on it, and it gets the strips a rounded rect
+        -- fully contains. A route crossing a corner is cut on that staircase
+        -- rather than on the arc; it never escapes the frame.
+        for i = 1, mapRound.bandCount do
+            local b = mapRound.bands[i]
+            if b[3] > b[1] and b[4] > b[2] then
+                drawList:PushClipRect(imgui.ImVec2(b[1], b[2]), imgui.ImVec2(b[3], b[4]), false)
+                gps().renderRouteLayer(drawList, scrollX, scrollY, windowPos, name)
+                drawList:PopClipRect()
+            end
+        end
+
+        -- The border reaches half its thickness outside the window, and its
+        -- anti-aliased edge a pixel past that, so it gets a clip of its own
+        -- rather than the overlay's - which stops exactly where the stroke
+        -- does and would shave the fringe off.
+        drawList:PushClipRect(
+            imgui.ImVec2(windowPos.x - borderSize - 2, windowPos.y - borderSize - 2),
+            imgui.ImVec2(windowPos.x + w + borderSize + 2, windowPos.y + h + borderSize + 2),
+            false)
+        drawMapFrame(drawList, name, borderSize)
+        drawList:PopClipRect()
+
+        drawList:PushClipRect(
+            imgui.ImVec2(windowPos.x + inset - borderSize, windowPos.y + inset - borderSize),
+            imgui.ImVec2(windowPos.x + w - inset + borderSize, windowPos.y + h - inset + borderSize),
+            false)
         -- Overlay stack, bottom to top. CRadar::DrawBlips fixes part of this
         -- order and the rest is ours:
         --   compass    - the game draws its (N) blip before every trace
@@ -1881,6 +2444,8 @@ local function renderMap(name)
             currentMapRotationEnabled = false
             currentMapRotationCenterX, currentMapRotationCenterY = nil, nil
         end
+        currentFrameInset = 0
+        mapRound.shape = SHAPE_RECT
 
         imgui.SetCursorPos(childStartPos)
         local contentWidth = (baseSize[0] * mapData.zoom[0]) * (12 + 2 * mapOuterMarginSizeInTiles)
@@ -1888,6 +2453,8 @@ local function renderMap(name)
     end
     imgui.EndChild()
     imgui.PopStyleVar()
+    currentFrameInset = 0
+    mapRound.shape = SHAPE_RECT
 end
 
 -- Public surface: only the entry-facing wiring points (the entry's

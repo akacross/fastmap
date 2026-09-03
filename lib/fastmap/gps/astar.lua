@@ -514,29 +514,39 @@ function M.step(st, maxExpand, deadline)
                     -- midpoint with m_dir pointing at m_attachedTo (verified
                     -- against all 31,466 navi nodes in a stock install: the
                     -- dot product with attachedTo - naviPos is 0.999 mean,
-                    -- zero counter-examples). So travelling u -> v with the
-                    -- navi attached to v runs WITH m_dir and uses the
-                    -- same-direction lanes; attached to u runs against it and
-                    -- uses the opposite-direction lanes. Zero lanes our way
-                    -- means the road is one-way against us.
+                    -- zero counter-examples).
                     --
-                    -- This is the same rule CPathFind::DoPathSearch applies
-                    -- under `sameLaneOnly`, though its branch reads inverted
-                    -- until you notice that DoPathSearch searches BACKWARDS:
-                    -- it seeds the open list with `target` (AddNodeToList(
-                    -- target, 0)) and stops when it reaches `origin`, so its
-                    -- edge `node -> linked` is travel `linked -> node`. Undo
-                    -- that flip and its test is exactly the one below. This
-                    -- search runs forwards, hence the fields appearing the
-                    -- other way up.
+                    -- Which lane field is OURS does NOT follow from that
+                    -- geometry, and this file used to assume it did: navi
+                    -- attached to v runs with m_dir, so read m_numSameDirLanes.
+                    -- CPathFind::DoPathSearch's `sameLaneOnly` branch reads it
+                    -- the other way up, and an earlier revision explained that
+                    -- away as DoPathSearch searching backwards. It is not that.
+                    -- DoPathSearch is right and the geometric argument is
+                    -- wrong, which San Andreas itself settles:
+                    --
+                    --   1,800 divided-carriageway pairs (one-way highway
+                    --   segments with an antiparallel neighbour 15-20 units
+                    --   away across a median). Under the geometric reading,
+                    --   the ONCOMING carriageway lies to the RIGHT of the
+                    --   direction it calls legal, on 1,800 of 1,800 - i.e. it
+                    --   has the whole map driving on the left. San Andreas
+                    --   drives on the right. Read the fields the way
+                    --   DoPathSearch does and all 1,800 land on the left.
+                    --
+                    -- Getting this backwards does not just mislabel one-way
+                    -- streets: with both carriageways in the graph, the router
+                    -- simply takes the other one, so a motorway leg comes out
+                    -- on the wrong side of the median. gps_test asserts the
+                    -- 1,800 directly.
                     if oneWay and naviAttach ~= nil then
                         local ni = linkNavi[li]
                         if ni >= 0 then
                             local lanes
                             if naviAttach[ni] == v then
-                                lanes = naviSame[ni]
-                            elseif naviAttach[ni] == u then
                                 lanes = naviOpp[ni]
+                            elseif naviAttach[ni] == u then
+                                lanes = naviSame[ni]
                             else
                                 lanes = 1 -- navi node not attached to either end
                             end

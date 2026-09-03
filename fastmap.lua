@@ -1,6 +1,6 @@
 script_name("fastmap")
 script_description("Full-screen world map, minimap and a path-node GPS router.")
-script_version("0.1.4")
+script_version("0.1.6")
 script_authors("akacross")
 script_url("https://akacross.net/")
 
@@ -225,6 +225,43 @@ imgui_funcs       = modules.imgui_funcs  -- global: fastmap.lua reads it directl
 colors            = modules.colors       -- global: fastmap.lua calls colors.convertColor
 
 local new = imgui.new
+
+--[[
+    THE ACCENT, AND THE TITLE BAR FILL - the whole theme change for this mod.
+
+    akacross.style 0.5.0 takes the accent pair as parameters, and deriveAccentColors
+    pushes it through the section headings, the card edge and title, the
+    checkmarks, the slider grabs, the tab highlights and the registry's default
+    title bar. The metrics, the greys and the rounding stay the shared theme's,
+    so this mod keeps tracking that file rather than drifting from a copy. There
+    is no palette here.
+
+    TWO COLOURS, BECAUSE THERE ARE TWO JOBS. ACCENT is the LIVE mark - check
+    marks, slider grabs, the section headings, the card edge - and it is meant
+    to be bright, because those are small. ACCENT_DIM is the RESTING FILL:
+    tabs, headers, hover states, borders, separators. Those are large areas,
+    and painting them at full accent turns a selected tab into a solid bar of
+    pure colour with the label sitting on top of it. #1C6E78 is autofps's own
+    dim half of the same pair, so this is that palette rather than a guess.
+
+    style.apply takes both (0.5.0); pass one and it behaves like 0.4.0, pass
+    none and the shared purple pair is unchanged.
+
+    {r,g,b} floats: that is what style.toAccent takes (it also accepts an ImVec4
+    out of a colour picker, which is how autobind feeds it a user setting). A
+    hex integer is silently ignored and the shared purple comes back. Each mod
+    declares its own pair rather than reading one from akacross.style, because
+    autobind's accent is a USER SETTING - the shared module owns the role split,
+    not the hue.
+
+    TITLEBAR_FILL is the second argument. window 0.3.0's default onTitleBar lets
+    the bar fill default to the ACTIVE ACCENT, which renders as a solid cyan
+    strip; the look this matches puts the dark panel colour there and keeps the
+    accent for things that are actually live.
+]]
+local ACCENT = {0x3A / 255, 0xCF / 255, 0xDE / 255}          -- autofps cyan #3ACFDE
+local ACCENT_DIM = {0x1C / 255, 0x6E / 255, 0x78 / 255}      -- the resting fill, #1C6E78
+local TITLEBAR_FILL = imgui.ImVec4(0x1A / 255, 0x20 / 255, 0x29 / 255, 1.0)  -- #1A2029
 
 -- akacross.functions does setfenv(1, extra_funcs), so everything that LOOKS
 -- like a global definition in that file (keycheck, PressTypes, getZoneName,
@@ -505,6 +542,22 @@ FastMap = {
     -- (12 and 6) with no way to change either.
     BorderSize = new.float[1](12.0),
     MiniMapBorderSize = new.float[1](6.0),
+
+    -- Corner rounding, per map. The map tiles are a square draw-list, so this
+    -- is applied as WindowRounding AND as an inset clip / stroke: a style var
+    -- alone is hidden under the tiles. MiniMap is a HUD widget and wants a
+    -- tighter radius; FastMap is near-fullscreen and still needs a bite you
+    -- can see at the corners. 0 restores the old square frame.
+    Rounding = new.float[1](18.0),
+    MiniMapRounding = new.float[1](16.0),
+
+    -- Circle overrides Rounding: the frame becomes the circle inscribed in the
+    -- window, its radius taken off the short side, so a window that is not
+    -- square keeps a margin down its long one. The map is cut to it, blips pin
+    -- to it, and lib/fastmap/fastmap.lua strokes the border itself - ImGui has
+    -- no circular window to borrow one from.
+    Circle = new.bool[1](false),
+    MiniMapCircle = new.bool[1](false),
 
     -- Extra pixels added to each map icon's drawn quad. Defaults match the old
     -- window-frame values because the icon renderer used to READ the frame
@@ -1020,7 +1073,7 @@ uiScaleDirty = false
 function commitUIScale()
     scaleM.recompute(Settings.uiScale[0])
     rebuildFontAtlas()
-    pcall(function() require('akacross.style').apply() end)
+    pcall(function() require('akacross.style').apply(ACCENT, ACCENT_DIM) end)
     if windows then windows:buildSizes() end
 end
 
@@ -1078,7 +1131,7 @@ imgui.OnInitialize(function()
 
     -- The theme. Every metric in it is in scaled pixels, so it is re-applied
     -- from commitUIScale too rather than baked once at the startup factor.
-    require('akacross.style').apply()
+    require('akacross.style').apply(ACCENT, ACCENT_DIM)
 
     -- base map + icons are always wanted (the MiniMap is on by default); mapHD
     -- is requested by fastmap when the HD toggle is on. The gate has already
@@ -1100,7 +1153,26 @@ end)
 -- One vector, handed to the registry by reference, updated once per frame.
 local noBackground = imgui.ImVec4(0, 0, 0, 0)
 
-windows = windowM.new{screenRes = screenRes, mousePos = mousePos}
+windows = windowM.new{
+    screenRes = screenRes,
+    mousePos = mousePos,
+    -- The registry's own bar, with the fill passed in - see TITLEBAR_FILL above.
+    -- Overlays never reach this: the registry only calls the hook for windows
+    -- whose `overlay` flag is false.
+    onTitleBar = function(name, title)
+        local e = windows and windows:get(name)
+        if not e then return end
+        local h = e.titlebarHeight and e.titlebarHeight[0]
+        require('akacross.style').titleBar{
+            title = title,
+            color = TITLEBAR_FILL,
+            -- the number the drag zone uses, so what you can see and what you
+            -- can grab stay one rectangle
+            scaledHeight = (h and h > 0) and h or nil,
+            onClose = function() e.open[0] = false end,
+        }
+    end,
+}
 
 --[[
     The overlay visibility guard, carried over from autobind's
@@ -1130,12 +1202,20 @@ menu.FastMap.sizer = function(size)
     local pad = FastMap.EdgePadding[0]
     size.x, size.y = screenRes.x - pad * 2, screenRes.y - pad * 2
 end
-menu.FastMap.style = function(p)
+-- Both maps draw their own frame. ImGui's is held at zero rather than fed the
+-- border and rounding settings: it has no circular window, and its rounded rect
+-- is a 12-gon, so lib/fastmap/fastmap.lua strokes the outline it already cut
+-- the map to. WindowBg stays transparent - the map's own edge is the shape now,
+-- so there is no sliver for a background to cover, and an unloaded atlas stays
+-- see-through as documented.
+local function mapWindowStyle(p)
     p:color(imgui.Col.WindowBg, noBackground)
-    p:color(imgui.Col.Border, FastMap.BorderColor)
-    p:varFloat(imgui.StyleVar.WindowBorderSize, menu.FastMap.borderSize[0])
+    p:varFloat(imgui.StyleVar.WindowBorderSize, 0)
+    p:varFloat(imgui.StyleVar.WindowRounding, 0)
     p:varVec2(imgui.StyleVar.WindowPadding, imgui.ImVec2(0, 0))
 end
+
+menu.FastMap.style = mapWindowStyle
 menu.FastMap.draw = function() fastmapM.renderMap("FastMap") end
 -- Per-open bookkeeping autobind did in its menuData edge loop. Without it the
 -- map keeps whatever icon sizing and gangzone pool it had last time, and
@@ -1168,12 +1248,7 @@ menu.MiniMap.sizer = function(size)
     size.y = math.floor(FastMap.MiniMapSize[1] * f + 0.5)
     scaleM.clampToScreen(size)
 end
-menu.MiniMap.style = function(p)
-    p:color(imgui.Col.WindowBg, noBackground)
-    p:color(imgui.Col.Border, FastMap.MiniMapBorderColor)
-    p:varFloat(imgui.StyleVar.WindowBorderSize, menu.MiniMap.borderSize[0])
-    p:varVec2(imgui.StyleVar.WindowPadding, imgui.ImVec2(0, 0))
-end
+menu.MiniMap.style = mapWindowStyle
 menu.MiniMap.draw = function() fastmapM.renderMap("MiniMap") end
 
 windows:add('FastMap', menu.FastMap)
@@ -1307,7 +1382,7 @@ windows:add('Fast Map Settings', {
     pos = Windows.positions.Settings,
     pivot = imgui.ImVec2(0.5, 0.5),
     size = imgui.ImVec2(SETTINGS_DESIGN.w, SETTINGS_DESIGN.h),
-    flags = imgui.WindowFlags.NoResize + imgui.WindowFlags.NoCollapse
+    flags = imgui.WindowFlags.NoResize + imgui.WindowFlags.NoCollapse + imgui.WindowFlags.NoTitleBar
         + imgui.WindowFlags.NoSavedSettings,
     borderSize = new.float(1),
     dragging = new.bool(true),
@@ -1342,9 +1417,36 @@ windows:add('Fast Map Settings', {
                 imgui.EndChild()
                 imgui.EndTabItem()
             end
-            if imgui.BeginTabItem("GPS") then
+            --[[
+                Three GPS tabs, not one (0.1.6).
+
+                The GPS panel carried Routing, Recalculation and Route Line
+                together: thirty-one control rows in a window whose tab bar
+                exists precisely so that nothing has to scroll. Worse, the
+                status line that reports WHY the GPS is disabled sat at the top
+                and the "Rebuild Graph" button that fixes it sat at the bottom,
+                so the two could not be on screen at once.
+
+                They split on what each one decides: Routing picks the road,
+                Tracking follows it, Route Line paints it.
+            ]]
+            if imgui.BeginTabItem("Routing") then
                 if imgui.BeginChild("##fmGpsBody", bodySize(), false) then
                     settingsM.renderGpsSettings()
+                end
+                imgui.EndChild()
+                imgui.EndTabItem()
+            end
+            if imgui.BeginTabItem("Tracking") then
+                if imgui.BeginChild("##fmGpsTrackBody", bodySize(), false) then
+                    settingsM.renderGpsTracking()
+                end
+                imgui.EndChild()
+                imgui.EndTabItem()
+            end
+            if imgui.BeginTabItem("Route Line") then
+                if imgui.BeginChild("##fmGpsLineBody", bodySize(), false) then
+                    settingsM.renderGpsRouteLine()
                 end
                 imgui.EndChild()
                 imgui.EndTabItem()
@@ -1500,6 +1602,9 @@ local lastFired = {}
     the map on the press that bound it.
 ]]
 function onWindowMessage(msg, wparam, lparam)
+    -- Escape closes the top menu instead of opening the game's pause screen.
+    if windowM.escapeKey(msg, wparam, lparam) then return end
+
     -- WM_KEYDOWN / WM_SYSKEYDOWN only: KEYUP would bind on release and CHAR
     -- gives a character, not a key.
     if msg == 256 or msg == 260 then

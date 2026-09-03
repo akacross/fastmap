@@ -389,7 +389,10 @@ Off-stream players are read from the trace array rather than
 
 Two harnesses were used and are worth recreating if these cdefs are touched.
 Host LuaJIT is 64-bit while the game is win32, so pointers must be rewritten to
-`uint32_t` to reproduce ILP32 offsets.
+`uint32_t` to reproduce ILP32 offsets. FastMap's `tRadarTrace` overlay follows
+that rule (`m_EntryExitPoolInd` is a `uint32_t`, not a `CEntryExit*`): a host
+pointer here made the struct 48 bytes on moondev instead of `VALIDATE_SIZE
+0x28`, and every blip after slot 0 was read from the wrong offset.
 
 1. **Struct probe** - slice the live `ffi.cdef` block out of `fastmap.lua`,
    `ffi.cdef` it, then assert every `ffi.offsetof` / `ffi.sizeof` against the

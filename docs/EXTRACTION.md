@@ -1,5 +1,13 @@
 # Extraction: FastMap/GPS and the driving overlays
 
+> **A record, not a reference.** This describes an extraction that has since
+> happened, so the counts are the "before" figures it was planned against and
+> several paths it links to no longer exist - `lib/autobind/speedo.lua` moved to
+> `lib/driving/`, `lib/autobind/fastmap.lua` became the `fastmap` mod. That is
+> the point of the document. For the tree as it stands see
+> [MODS.md](MODS.md).
+
+
 Splitting three subsystems out of autobind into standalone mods. Seam analysis,
 ordering, and progress. Companions: [MANIFEST.md](MANIFEST.md) for what autobind
 owns, [SHARED_RUNTIME.md](SHARED_RUNTIME.md) for `akacross.deps` and the
