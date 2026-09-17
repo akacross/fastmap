@@ -1,5 +1,5 @@
 local imgui_funcs = {}
-imgui_funcs._VERSION = '0.2.1'
+imgui_funcs._VERSION = '0.2.2'  -- 0.2.2: added mouseCapture/mouseAllUp/mouseCaptureReset
 imgui_funcs.__index = imgui_funcs
 
 local imgui = require("mimgui")
@@ -268,6 +268,77 @@ function imgui_funcs.CustomTooltip(tooltip)
         imgui.EndTooltip()
         imgui.PopStyleVar()
     end
+end
+
+--[[
+    MOUSE CAPTURE, shared by the two rebind editors.
+
+    Both akacross.keybinds (a mod's own chords) and akacross.controls_ui (the
+    game's bindings) need "which mouse button was just pressed", and neither
+    can get it the way it gets keys. Keyboard capture reads WM_KEYDOWN in
+    onWindowMessage and consumes it, which keeps the press away from the game.
+    Mouse presses do not arrive that way - and while a settings window is open
+    the cursor module has already taken the mouse off the game - so the state
+    ImGui has already collected is both sufficient and cheaper than a second
+    window hook.
+
+    EDGES, NOT LEVELS. io.MouseDown is a level, and a bind must fire once per
+    press. Previous state is held here rather than in each caller so two
+    editors in one window cannot both claim the same click.
+
+    THE ARMING CLICK. ImGui buttons activate on RELEASE, so the click that arms
+    a cell has already had its press consumed by the time capture starts, and
+    the next press is a genuine bind. What still needs handling is the press
+    this function reports: its release is still to come, and it will activate
+    whatever widget sits under the cursor. Callers guard that with
+    mouseAllUp() - see the swallow-until-release flag in controls_ui.
+
+    THE WHEEL is a delta rather than a button, and ImGui will also scroll the
+    window with it. Passing consumeWheel zeroes io.MouseWheel after reading, so
+    a wheel binding does not also scroll the list out from under the row being
+    bound. That only works if this is called BEFORE the scrolling region is
+    drawn.
+]]
+local mousePrev = {false, false, false, false, false}
+
+--- What the mouse did this frame, as an edge.
+---@param consumeWheel boolean|nil zero io.MouseWheel after reading it
+---@return number|nil button ImGui button index 0..4, on the press edge only
+---@return number|nil wheel  io.MouseWheel when it moved and no button fired
+function imgui_funcs.mouseCapture(consumeWheel)
+    local io = imgui.GetIO()
+    local pressed = nil
+    for i = 0, 4 do
+        local down = io.MouseDown[i] and true or false
+        if down and not mousePrev[i + 1] then pressed = pressed or i end
+        mousePrev[i + 1] = down
+    end
+    if pressed then return pressed, nil end
+
+    local wheel = io.MouseWheel
+    if wheel ~= 0 then
+        if consumeWheel then io.MouseWheel = 0 end
+        return nil, wheel
+    end
+    return nil, nil
+end
+
+--- True when no mouse button is held. The release edge a caller waits for
+--- before it lets clicks reach widgets again.
+---@return boolean
+function imgui_funcs.mouseAllUp()
+    local io = imgui.GetIO()
+    for i = 0, 4 do
+        if io.MouseDown[i] then return false end
+    end
+    return true
+end
+
+--- Forget the held state, so a freshly armed capture cannot inherit an edge
+--- from before it was armed.
+function imgui_funcs.mouseCaptureReset()
+    local io = imgui.GetIO()
+    for i = 0, 4 do mousePrev[i + 1] = io.MouseDown[i] and true or false end
 end
 
 function imgui_funcs.loadFontIcons(fileOrMemory, fontSize, min, max, fontdata)

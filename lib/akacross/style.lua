@@ -15,7 +15,7 @@
     factor. Fractions (alignment, alpha) are unitless and stay as-is.
 ]]
 
-local M = { _VERSION = '0.7.0' }
+local M = { _VERSION = '0.8.0' }
 
 local imgui = require('mimgui')
 local scaleM = require('akacross.scale')
@@ -24,6 +24,13 @@ local scaleM = require('akacross.scale')
 local imgui_funcs = require('akacross.imgui_funcs')
 
 local ImVec2, ImVec4 = imgui.ImVec2, imgui.ImVec4
+
+-- Some mimgui releases bind BeginTabItem but do not publish TabItemFlags on
+-- the Lua module. The C enum value is stable in the bundled Dear ImGui API;
+-- prefer the named export when present and retain compatibility when it is
+-- absent.
+local TAB_SET_SELECTED = imgui.TabItemFlags
+    and imgui.TabItemFlags.SetSelected or 2
 
 -- Accent is the same purple autobind used for its map borders, so the settings
 -- window and the thing it configures read as one mod.
@@ -284,7 +291,7 @@ function M.section(title)
     end
     imgui.Spacing()
     imgui.PushStyleColor(imgui.Col.Text, SECTION_TEXT)
-    imgui.Text(caption)
+    imgui.Text('%s', caption)
     imgui.PopStyleColor()
     imgui.Separator()
     imgui.Spacing()
@@ -365,21 +372,21 @@ function M.card(opts)
         clickSize.x, clickSize.y = imgui.CalcTextSize(title).x, 0
         if imgui.Selectable(title, false, 0, clickSize) then opts.onClick() end
     else
-        imgui.Text(title)
+        imgui.Text('%s', title)
     end
     imgui.PopStyleColor()
-    if opts.tooltip and imgui.IsItemHovered() then imgui.SetTooltip(opts.tooltip) end
+    if opts.tooltip and imgui.IsItemHovered() then imgui.SetTooltip('%s', opts.tooltip) end
 
     if opts.right then
         local text = opts.right()
         imgui.SameLine()
         imgui.SetCursorPosX(x0 + avail - imgui.CalcTextSize(text).x - pad)
-        imgui.TextDisabled(text)
+        imgui.TextDisabled('%s', text)
     end
 
     if opts.status then
         imgui.SetCursorPosX(x0 + pad)
-        imgui.TextDisabled(opts.status())
+        imgui.TextDisabled('%s', opts.status())
     end
 
     imgui.SetCursorPosY(imgui.GetCursorPosY() + scaleM.f(10))
@@ -559,7 +566,7 @@ function M.titleBar(opts)
         end
         imgui.PopStyleColor(4)
         if imgui.IsItemHovered() then
-            imgui.SetTooltip(opts.closeTip or 'Close (ESC)')
+            imgui.SetTooltip('%s', opts.closeTip or 'Close (ESC)')
         end
     end
 
@@ -570,6 +577,82 @@ function M.titleBar(opts)
     tbCursor.y = wpos.y + h + imgui.GetStyle().ItemSpacing.y
     imgui.SetCursorScreenPos(tbCursor)
     return h
+end
+
+--[[
+    tabs(list, activeIndex) -> newIndex
+
+    A small adapter around ImGui's native tab bar. Several mods grew private
+    rows of Button calls before the shared theme had tab colours; those rows
+    look like toolbars and each has its own selected-colour workaround. Native
+    tabs already consume the Tab palette installed by apply(), so this helper
+    supplies the one missing piece: an index in and an index out for callers
+    whose body is rendered after the strip.
+
+    Each entry may be a string or a table with `label` or `title`. PushIDInt is
+    deliberately used instead of appending an id to the caption: a visible
+    caption is allowed to contain '#'. The list must be stable across frames.
+]]
+local tabState = setmetatable({}, {__mode = 'k'})
+local nextTabId = 0
+
+local function tabLabel(tab)
+    if type(tab) == 'table' then return tab.label or tab.title or '?' end
+    return tostring(tab)
+end
+
+function M.tabs(list, activeIndex)
+    if type(list) ~= 'table' or #list == 0 then return activeIndex end
+
+    local requested = math.floor(tonumber(activeIndex) or 1)
+    if requested < 1 then requested = 1 end
+    if requested > #list then requested = #list end
+
+    local state = tabState[list]
+    if not state then
+        nextTabId = nextTabId + 1
+        state = {active = nil, id = nextTabId}
+        tabState[list] = state
+    end
+
+    local selected = requested
+    local force = state.active ~= requested
+    imgui.PushIDInt(state.id)
+    if imgui.BeginTabBar('##akaTabs') then
+        for i = 1, #list do
+            imgui.PushIDInt(i)
+            local flags = force and i == requested
+                and TAB_SET_SELECTED or 0
+            if imgui.BeginTabItem(tabLabel(list[i]), nil, flags) then
+                selected = i
+                imgui.EndTabItem()
+            end
+            imgui.PopID()
+        end
+        imgui.EndTabBar()
+    end
+    imgui.PopID()
+    state.active = selected
+    return selected
+end
+
+--[[
+    badge(text, tooltip, muted)
+
+    A compact inline status word for dense rows. It intentionally uses the
+    theme's existing accent or disabled-text colour instead of introducing a
+    second status palette. The raw Text and SetTooltip bindings are variadic,
+    so both caller strings are data arguments, never format strings.
+]]
+function M.badge(text, tooltip, muted)
+    if muted then
+        imgui.TextDisabled('%s', text)
+    else
+        imgui.PushStyleColor(imgui.Col.Text, CARD_TEXT)
+        imgui.Text('%s', text)
+        imgui.PopStyleColor()
+    end
+    if tooltip and imgui.IsItemHovered() then imgui.SetTooltip('%s', tooltip) end
 end
 
 --[[
@@ -592,7 +675,7 @@ end
 local LABEL_W = 150
 M.LABEL_W = LABEL_W
 function M.labelled(text, tooltipFn)
-    imgui.Text(text)
+    imgui.Text('%s', text)
     if tooltipFn then tooltipFn() end
     imgui.SameLine(scaleM.f(LABEL_W))
     imgui.PushItemWidth(scaleM.f(210))

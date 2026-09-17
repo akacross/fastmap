@@ -36,7 +36,7 @@
 ]]
 
 local deps = {}
-deps._VERSION = '0.4.0'
+deps._VERSION = '0.7.0'
 
 -- Colour of the in-chat fatal notice. Matches what autofps used before this
 -- module existed.
@@ -661,6 +661,1001 @@ function deps.selfHeal(cfg)
         cfg.reload()
     end)
     return true
+end
+
+-- ===========================================================================
+-- TIER 2 - release manifests and the shared-library resolver (0.5.0)
+-- ===========================================================================
+--[[
+    WHY THIS EXISTS
+
+    lib/akacross is ONE folder shared by every mod, and a mod's files depend on
+    each other, not just on the entry. Pinning from the entry alone (autobind's
+    old `version =` pins) only ever covered the first level: when a shared
+    library started calling a function new in ANOTHER library, nothing asked
+    for the newer copy, and the satellite updaters replaced only their entry
+    script. Updating one mod could equally hand an OLDER mod a library newer
+    than it can use.
+
+    THE MANIFEST
+
+    Every release carries a generated manifest (lib/akacross/test/manifest.lua
+    writes it): the files that release needs, each with the version it was
+    built against, a URL pinned to that release's tag, and a requirement range.
+
+        {
+          schema = 1, mod = 'hud', version = '1.4.45', revision = 1,
+          entry = 'hud.lua',
+          entryUrl = 'https://gitlab.com/akacross/hud/-/raw/v1.4.45/hud.lua',
+          files = {
+            ['akacross/style.lua'] = {version = '0.8.0', compat = '0.0.0',
+                                       url = '.../-/raw/v1.4.45/lib/akacross/style.lua'},
+          },
+          requires = {['akacross/style.lua'] = '>=0.8.0'},
+        }
+
+    The installed copy is lib/<mod>/manifest.lua (a Lua table, loaded in an
+    empty environment - no JSON codec needed, which MoonLoader lacks outside
+    the game). The release branch carries the same table as update.json
+    `modules`, which a maintainer may EDIT after release: cap a range
+    (`>=0.8.0 <0.9.0`), or point a file at an older tag's URL, so an old copy
+    of a mod is never handed a library it cannot use.
+
+    COMPATIBILITY
+
+    A library's `_VERSION` says what it is; its optional `_COMPAT` says the
+    OLDEST version it is still a drop-in for. It defaults to 0.0.0 (nothing
+    ever broke) and is raised only by a breaking change - removing or changing
+    an export. A requirement `>=R` accepts version V when V >= R, V is below any
+    cap, and _COMPAT <= R.
+
+    THE RESOLVER
+
+    plan() takes every INSTALLED mod's manifest (an entry script whose file is
+    gone no longer counts) and, per file, keeps the installed copy when it
+    satisfies every mod; otherwise it picks the highest offered copy that does.
+    When none does, it reports the conflict with the mods involved and changes
+    nothing - an update that would break another mod is refused rather than
+    installed. Versions are read from the file TEXT, never by require(), so a
+    stale module that would crash on load can still be inspected.
+]]
+
+deps.MANIFEST_SCHEMA = 1
+
+-- Forward declarations: the hash cache below reads and writes the same state
+-- files the sync helpers do, and those are defined further down. A plain call
+-- would resolve to a nil GLOBAL at runtime (caught the first time the cache
+-- was exercised in the harness, not by any load-time check).
+local readState, writeState
+
+local function readAll(path)
+    local f = io.open(path, 'rb')
+    if not f then f = io.open((path:gsub('\\', '/')), 'rb') end
+    if not f then return nil end
+    local s = f:read('*a')
+    f:close()
+    return s
+end
+
+local function writeAll(path, text)
+    local f = io.open(path, 'wb')
+    if not f then return false end
+    f:write(text)
+    f:close()
+    return true
+end
+
+--[[
+    FILE HASHES (0.6.0)
+
+    A version is a claim; a hash is the bytes. The manifest carries a sha256
+    per file, and it buys three things:
+
+      * a download is verified against the manifest before it is installed -
+        stronger than "it parses", and the only check that catches a stale CDN
+        copy or a truncated transfer that happens to be valid Lua;
+      * a file whose version matches but whose bytes do not is LOCALLY
+        MODIFIED. That is a developer editing a library in place, and an update
+        must leave it alone rather than quietly reverting the work. It is
+        reported, and only a reinstall replaces it;
+      * the release check can tell "changed" from "changed and re-versioned"
+        exactly.
+
+    Hashing every file on every plan would be wasteful, so hashes are cached in
+    config/akacross/hashes.lua against the file's size and modification time
+    (lfs when the install has it, size alone when it does not) and recomputed
+    only when one of those moves.
+]]
+local hashModule
+local function hasher()
+    if hashModule == nil then
+        local ok, mod = pcall(require, 'akacross.hash')
+        hashModule = (ok and type(mod) == 'table' and mod.file) and mod or false
+    end
+    return hashModule or nil
+end
+
+local lfsModule
+local function fileStamp(path)
+    if lfsModule == nil then
+        local ok, mod = pcall(require, 'lfs')
+        lfsModule = (ok and type(mod) == 'table' and mod.attributes) and mod or false
+    end
+    local size, mtime
+    if lfsModule then
+        local ok, attr = pcall(lfsModule.attributes, path)
+        if ok and type(attr) == 'table' then size, mtime = attr.size, attr.modification end
+    end
+    if not size then
+        local f = io.open(path, 'rb') or io.open((path:gsub('\\', '/')), 'rb')
+        if f then size = f:seek('end'); f:close() end
+    end
+    return size, mtime
+end
+
+local hashCache          -- path -> {size, mtime, sha}
+local hashCacheDirty = false
+local hashCachePath
+
+--- sha256 of a file, cached against its size and mtime. nil when the file is
+--- unreadable or akacross.hash is missing.
+function deps.fileHash(path, workDir)
+    local h = hasher()
+    if not h then return nil end
+    if not hashCache then
+        hashCachePath = (workDir or getWorkingDirectory()) .. '\\config\\akacross\\hashes.lua'
+        hashCache = readState(hashCachePath)
+    end
+    local size, mtime = fileStamp(path)
+    if not size then return nil end
+    local key = tostring(path):gsub('\\', '/')
+    local entry = hashCache[key]
+    if entry and entry.size == size and entry.mtime == mtime and entry.sha then
+        return entry.sha, size
+    end
+    local sha = h.file(path)
+    if not sha then return nil end
+    hashCache[key] = {size = size, mtime = mtime, sha = sha}
+    hashCacheDirty = true
+    return sha, size
+end
+
+--- Write the hash cache back, once, after a pass that may have filled it.
+function deps.flushHashCache()
+    if hashCacheDirty and hashCachePath then
+        createDirectory(hashCachePath:match('^(.*)[\\/][^\\/]+$'))
+        writeState(hashCachePath, hashCache)
+        hashCacheDirty = false
+    end
+end
+
+--- The version metadata in a file's text: {version =, compat =}, or nil when
+--- the file is missing or empty. A file without `_VERSION` (third-party code
+--- shipped as-is) reports version nil and can only be required to be present.
+function deps.fileMeta(path)
+    local text = readAll(path)
+    if not text or #text == 0 then return nil end
+    return {
+        version = text:match("_VERSION%s*=%s*['\"]([^'\"]+)['\"]"),
+        compat = text:match("_COMPAT%s*=%s*['\"]([^'\"]+)['\"]"),
+    }
+end
+
+--- '>=0.2.2', '0.2.2' (same), '>=0.2.2 <0.3.0', '<0.3.0', '' or '*' (present),
+--- and '=0.2.2' - EXACTLY that version, which is what a deliberate downgrade
+--- asks for: a mod's own files have no compatibility contract with each other,
+--- so going back to an older release means going back to its copies, not to
+--- "at least" them.
+function deps.parseRange(s)
+    local range = {}
+    s = tostring(s or '')
+    for op, v in s:gmatch('([<>=]*)%s*([%w%.]+)') do
+        if op == '<' then range.max = v
+        elseif op == '=' or op == '==' then range.exact = v
+        else range.min = v
+        end
+    end
+    return range
+end
+
+--- Does an installed or offered copy satisfy one requirement? -> ok, why
+function deps.satisfies(meta, rangeStr, cmp)
+    cmp = cmp or deps.compareVersions
+    if not meta then return false, 'missing' end
+    local range = deps.parseRange(rangeStr)
+    if range.exact then
+        if not meta.version then return false, 'has no version' end
+        if cmp(meta.version, range.exact) ~= 0 then
+            return false, ('%s is not %s'):format(meta.version, range.exact)
+        end
+        return true
+    end
+    if range.min then
+        if not meta.version then return false, 'has no version' end
+        if cmp(meta.version, range.min) < 0 then
+            return false, ('%s is older than %s'):format(meta.version, range.min)
+        end
+        if meta.compat and cmp(meta.compat, range.min) > 0 then
+            return false, ('%s dropped compatibility below %s'):format(meta.version, meta.compat)
+        end
+    end
+    if range.max and meta.version and cmp(meta.version, range.max) >= 0 then
+        return false, ('%s is not below %s'):format(meta.version, range.max)
+    end
+    return true
+end
+
+-- ---------------------------------------------------------------------------
+-- Manifest files
+-- ---------------------------------------------------------------------------
+local function isRelPath(p)
+    return type(p) == 'string' and p ~= '' and not p:find('%.%.')
+        and not p:find('^[\\/]') and not p:find(':')
+end
+
+--- Shape-check a manifest from ANY source (a local file or remote JSON). Paths
+--- must be plain lib-relative ones and URLs http(s): a manifest is data a
+--- maintainer can edit after release, and a bad one must never write outside
+--- lib/. Returns the manifest, or nil and why.
+function deps.checkManifest(m)
+    if type(m) ~= 'table' then return nil, 'not a table' end
+    if type(m.mod) ~= 'string' or not m.mod:find('^[%w_]+$') then return nil, 'bad mod name' end
+    if type(m.version) ~= 'string' then return nil, 'no version' end
+    if type(m.files) ~= 'table' or type(m.requires) ~= 'table' then return nil, 'no files/requires' end
+    if m.entry ~= nil and not isRelPath(m.entry) then return nil, 'bad entry path' end
+    for path, f in pairs(m.files) do
+        if not isRelPath(path) or type(f) ~= 'table' then return nil, 'bad file ' .. tostring(path) end
+        if f.url ~= nil and (type(f.url) ~= 'string' or not f.url:find('^https?://')) then
+            return nil, 'bad url for ' .. path
+        end
+        if f.sha256 ~= nil and (type(f.sha256) ~= 'string' or not f.sha256:find('^%x%x%x%x+$')) then
+            return nil, 'bad sha256 for ' .. path
+        end
+    end
+    for path, r in pairs(m.requires) do
+        if not isRelPath(path) or type(r) ~= 'string' then return nil, 'bad requirement ' .. tostring(path) end
+    end
+    if m.assets ~= nil then
+        if type(m.assets) ~= 'table' then return nil, 'bad assets' end
+        for path, a in pairs(m.assets) do
+            if not isRelPath(path) or type(a) ~= 'table' then return nil, 'bad asset ' .. tostring(path) end
+            if type(a.url) ~= 'string' or not a.url:find('^https?://') then return nil, 'bad asset url for ' .. path end
+            if a.sha256 ~= nil and (type(a.sha256) ~= 'string' or not a.sha256:find('^%x%x%x%x+$')) then
+                return nil, 'bad asset sha256 for ' .. path
+            end
+            if a.fallback ~= nil then
+                if type(a.fallback) ~= 'table' or not isRelPath(a.fallback.path or '')
+                    or type(a.fallback.url) ~= 'string' or not a.fallback.url:find('^https?://') then
+                    return nil, 'bad asset fallback for ' .. path
+                end
+            end
+        end
+    end
+    return m
+end
+
+--- Load an installed manifest.lua in an empty environment.
+function deps.loadManifest(path)
+    local text = readAll(path)
+    if not text then return nil, 'missing' end
+    local chunk, err = loadstring(text, '=manifest')
+    if not chunk then return nil, err end
+    setfenv(chunk, {})
+    local ok, m = pcall(chunk)
+    if not ok then return nil, m end
+    return deps.checkManifest(m)
+end
+
+-- Deterministic Lua source for a manifest: sorted keys, strings escaped with
+-- %q, so a regenerated manifest diffs cleanly.
+local function serialize(v, indent)
+    indent = indent or ''
+    local t = type(v)
+    if t == 'string' then return ('%q'):format(v) end
+    if t == 'number' or t == 'boolean' then return tostring(v) end
+    if t ~= 'table' then return 'nil' end
+    local keys = {}
+    for k in pairs(v) do keys[#keys + 1] = k end
+    table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+    local inner = indent .. '    '
+    local out = {'{'}
+    for _, k in ipairs(keys) do
+        local key = (type(k) == 'string' and k:find('^[%a_][%w_]*$')) and k
+            or ('[' .. serialize(k) .. ']')
+        out[#out + 1] = ('\n%s%s = %s,'):format(inner, key, serialize(v[k], inner))
+    end
+    out[#out + 1] = '\n' .. indent .. '}'
+    return table.concat(out)
+end
+deps.serialize = serialize
+
+function deps.writeManifest(path, m)
+    return writeAll(path, '-- Generated release manifest. See lib/akacross/deps.lua (TIER 2).\nreturn ' .. serialize(m) .. '\n')
+end
+
+--- Every installed mod's manifest: lib/<mod>/manifest.lua whose entry script
+--- still exists. `except` skips one mod (the one an update is replacing).
+function deps.installedManifests(workDir, except)
+    local list = {}
+    if type(findFirstFile) ~= 'function' then return list end
+    local libDir = workDir .. '\\lib\\'
+    local handle, name = findFirstFile(libDir .. '*')
+    while handle and name do
+        if name ~= '.' and name ~= '..' and name ~= except then
+            local m = deps.loadManifest(libDir .. name .. '\\manifest.lua')
+            if m and m.mod == name then
+                local entry = m.entry and (workDir .. '\\' .. m.entry:gsub('/', '\\'))
+                if not entry or not deps.missingOrEmpty(entry) then
+                    list[#list + 1] = m
+                end
+            end
+        end
+        name = findNextFile(handle)
+    end
+    if handle then findClose(handle) end
+    return list
+end
+
+-- ---------------------------------------------------------------------------
+-- The planner (pure)
+-- ---------------------------------------------------------------------------
+--[[
+    plan(manifests, opts) -> {fetch = {...}, conflicts = {...}, ok = bool}
+
+    opts.readMeta(path)  meta for a lib-relative path (default: fileMeta under
+                         opts.libDir)
+    opts.cmp             version comparator
+
+    fetch[i]     = {path, url, version, from, installed}
+    conflicts[i] = {path, installed, constraints = {{mod, range, why}}}
+]]
+function deps.plan(manifests, opts)
+    opts = opts or {}
+    local cmp = opts.cmp or deps.compareVersions
+    local readMeta = opts.readMeta or function(path)
+        return deps.fileMeta(opts.libDir .. path:gsub('/', '\\'))
+    end
+
+    local constraints, offers, paths = {}, {}, {}
+    for _, m in ipairs(manifests) do
+        for path, range in pairs(m.requires) do
+            if not constraints[path] then
+                constraints[path] = {}
+                paths[#paths + 1] = path
+            end
+            table.insert(constraints[path], {mod = m.mod, range = range})
+        end
+        for path, f in pairs(m.files) do
+            if f.url then
+                offers[path] = offers[path] or {}
+                table.insert(offers[path], {version = f.version, compat = f.compat, url = f.url,
+                                            sha256 = f.sha256, size = f.size, from = m.mod})
+            end
+        end
+    end
+    table.sort(paths)
+
+    local result = {fetch = {}, conflicts = {}, rows = {}, ok = true}
+    for _, path in ipairs(paths) do
+        local list = constraints[path]
+        local function fits(meta)
+            for _, c in ipairs(list) do
+                if not deps.satisfies(meta, c.range, cmp) then return false end
+            end
+            return true
+        end
+
+        local installed = readMeta(path)
+        local row = {path = path, installed = installed and installed.version,
+                     present = installed ~= nil, constraints = list}
+        result.rows[#result.rows + 1] = row
+
+        if not fits(installed) then
+            local candidates = offers[path] or {}
+            table.sort(candidates, function(a, b)
+                local av, bv = a.version or '0', b.version or '0'
+                local c = cmp(av, bv)
+                if c ~= 0 then return c > 0 end
+                return a.from < b.from
+            end)
+            local pick
+            for _, cand in ipairs(candidates) do
+                if fits(cand) then pick = cand break end
+            end
+            if pick then
+                row.sha256 = pick.sha256
+                local direction = 'install'
+                if installed then
+                    direction = (installed.version and cmp(pick.version or '0', installed.version) < 0)
+                        and 'downgrade' or 'update'
+                end
+                row.action, row.version, row.from = direction, pick.version, pick.from
+                table.insert(result.fetch, {
+                    path = path, url = pick.url, version = pick.version, sha256 = pick.sha256,
+                    from = pick.from, installed = installed and installed.version,
+                })
+            else
+                local detail = {}
+                for _, c in ipairs(list) do
+                    local ok, why = deps.satisfies(installed, c.range, cmp)
+                    table.insert(detail, {mod = c.mod, range = c.range, why = not ok and why or nil})
+                end
+                row.action = 'conflict'
+                table.insert(result.conflicts, {
+                    path = path, installed = installed and installed.version, constraints = detail,
+                })
+                result.ok = false
+            end
+        else
+            row.action = 'keep'
+            --[[
+                LOCALLY MODIFIED: the version is what the release ships, the
+                bytes are not. Someone edited it - this repo is also somebody's
+                game folder - so an update reports it and moves on. Only a
+                reinstall (force), which is the explicit "give me the published
+                copy back" button, replaces it.
+            ]]
+            local own
+            for _, cand in ipairs(offers[path] or {}) do
+                if not own or (cand.version and own.version and cmp(cand.version, own.version) > 0) then own = cand end
+            end
+            if opts.hashOf and own and own.sha256 and installed and installed.version
+                and own.version and cmp(installed.version, own.version) == 0 then
+                local actual = opts.hashOf(path)
+                if actual and actual ~= own.sha256 then
+                    row.action, row.sha256, row.version, row.from = 'modified', own.sha256, own.version, own.from
+                    row.url = own.url
+                end
+            end
+            --[[
+                REINSTALL (opts.force = mod name): refetch that mod's OWN copy
+                of a file that already fits - but only files it versions (a
+                presence-only third-party file, a loaded DLL above all, is never
+                replaced) and only when its copy still satisfies every installed
+                mod. A shared library another mod needs newer stays as it is:
+                a reinstall must not become a downgrade.
+            ]]
+            if opts.force then
+                local own
+                for _, cand in ipairs(offers[path] or {}) do
+                    if cand.from == opts.force then own = cand end
+                end
+                if row.action == 'modified' then row.action = 'keep' end
+                local ownRange
+                for _, c in ipairs(list) do
+                    if c.mod == opts.force then ownRange = c.range end
+                end
+                if own and ownRange and ownRange ~= '' and fits(own) then
+                    row.action, row.version, row.from = 'reinstall', own.version, own.from
+                    table.insert(result.fetch, {
+                        path = path, url = own.url, version = own.version, sha256 = own.sha256,
+                        from = own.from, installed = installed and installed.version, reinstall = true,
+                    })
+                end
+            end
+        end
+    end
+    return result
+end
+
+--- One readable line per conflict, for the log and for chat.
+function deps.describeConflict(c)
+    local parts = {}
+    for _, k in ipairs(c.constraints) do
+        parts[#parts + 1] = ('%s needs %s'):format(k.mod, k.range ~= '' and k.range or 'it present')
+    end
+    return ('lib/%s (installed %s): %s - no available copy satisfies all of them')
+        :format(c.path, tostring(c.installed or 'none'), table.concat(parts, ', '))
+end
+
+-- ---------------------------------------------------------------------------
+-- Applying a plan
+-- ---------------------------------------------------------------------------
+--[[
+    applyPlan(items, cfg, onDone)
+
+    items: {{url, target}} - absolute targets, installed in list order, so the
+    caller puts libraries first and an entry script LAST (its swap is the
+    commit point). Everything is staged to <target>.new, EVERY file is
+    validated before ANY is installed, and a failed download or validation
+    leaves the install untouched.
+
+    Each item may carry `sha256`: the download must hash to it or the whole
+    batch is discarded.
+
+    cfg.log, cfg.validate(item, stagedPath) -> ok, why  (extra per-item checks,
+    e.g. an entry must carry the advertised version)
+    cfg.beforeInstall()  runs once everything has validated, before the first
+                         install - where a caller persists "update in progress"
+    cfg.timeoutMs        default 60000
+
+    onDone(ok, message, installedCount)
+]]
+function deps.applyPlan(items, cfg, onDone)
+    cfg = cfg or {}
+    local log = cfg.log or print
+    if #items == 0 then onDone(true, 'nothing to do', 0) return end
+
+    local total, arrived = #items, 0
+    for _, item in ipairs(items) do
+        item.staging = item.target .. '.new'
+        os.remove(item.staging)
+        local folder = item.target:match('^(.*)[\\/][^\\/]+$')
+        if folder then createDirectory(folder) end
+    end
+    local timeoutMs = cfg.timeoutMs or 60000
+
+    local function discard()
+        for _, item in ipairs(items) do os.remove(item.staging) end
+    end
+
+    -- One thread owns the batch. A download that never reports completion
+    -- (dead connection) ends the batch as a failure rather than leaving the
+    -- mod halted forever.
+    lua_thread.create(function()
+        local waited = 0
+        while arrived < total and waited < timeoutMs do
+            wait(100)
+            waited = waited + 100
+        end
+        if arrived < total then
+            discard()
+            onDone(false, ('timed out: %d of %d downloads arrived'):format(arrived, total), 0)
+            return
+        end
+        wait(250) -- settle: status 6 fires before the handle closes
+
+        for _, item in ipairs(items) do
+            local ok, why
+            for _ = 1, 8 do
+                ok, why = deps.validate(item.staging)
+                if ok or (why ~= 'empty file' and why ~= 'unreadable') then break end
+                wait(250)
+            end
+            --[[
+                THE HASH IS THE REAL CHECK. deps.validate only proves the bytes
+                are not an error page and that Lua parses them; a stale CDN copy
+                or a truncated-but-valid file passes that and fails this.
+            ]]
+            if ok and item.sha256 then
+                local h = hasher()
+                local actual = h and h.file(item.staging)
+                if not actual then
+                    ok, why = false, 'cannot hash the download'
+                elseif actual ~= item.sha256 then
+                    ok, why = false, ('sha256 mismatch (got %s, expected %s)')
+                        :format(actual:sub(1, 12), item.sha256:sub(1, 12))
+                end
+            end
+            if ok and cfg.validate then ok, why = cfg.validate(item, item.staging) end
+            if not ok then
+                discard()
+                onDone(false, ('%s failed validation (%s)'):format(item.url, tostring(why)), 0)
+                return
+            end
+        end
+
+        if cfg.beforeInstall then cfg.beforeInstall() end
+        local count = 0
+        for _, item in ipairs(items) do
+            local ok, err = deps.installFile(item.staging, item.target)
+            if not ok then
+                discard()
+                onDone(false, ('could not install %s (%s)'):format(item.target, tostring(err)), count)
+                return
+            end
+            count = count + 1
+            log('installed ' .. item.target)
+        end
+        onDone(true, 'installed', count)
+    end)
+
+    for _, item in ipairs(items) do
+        log('downloading ' .. item.url)
+        downloadUrlToFile(item.url, item.staging, function(_, status)
+            if status == 6 and not item.arrived then
+                item.arrived = true
+                arrived = arrived + 1
+            end
+        end)
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- Startup sync and release install - what the mods call
+-- ---------------------------------------------------------------------------
+function readState(path)
+    local text = path and readAll(path)
+    if not text then return {} end
+    local chunk = loadstring(text, '=syncstate')
+    if not chunk then return {} end
+    setfenv(chunk, {})
+    local ok, t = pcall(chunk)
+    return (ok and type(t) == 'table') and t or {}
+end
+
+function writeState(path, t)
+    if path then writeAll(path, 'return ' .. serialize(t) .. '\n') end
+end
+
+--- The sync state file (loop guards, and what a caller wants to remember
+--- across launches). Exported so a mod can record that it is running a build
+--- newer than any release, which is what stops the manifest fetch retrying.
+function deps.statePath(workDir)
+    return (workDir or getWorkingDirectory()) .. '\\config\\akacross\\sync.lua'
+end
+
+function deps.readSyncState(workDir)
+    return readState(deps.statePath(workDir))
+end
+
+function deps.writeSyncState(state, workDir)
+    createDirectory((workDir or getWorkingDirectory()) .. '\\config\\akacross')
+    writeState(deps.statePath(workDir), state)
+end
+
+
+--[[
+    sync(cfg) -> true when a repair was started (the caller must stop loading:
+    `function main() wait(-1) end return`)
+
+    Runs BEFORE the caller's first require(). With this mod's manifest
+    installed it resolves every installed mod's requirements and repairs what
+    is missing, stale or incompatible, then reloads. Conflicts are logged and
+    left alone - the mod still tries to start.
+
+    Without a manifest for the RUNNING version (a working copy, or an entry
+    that arrived through an old single-file updater) it first fetches the
+    manifest for this exact version - the branch copy when its version
+    matches (it may carry maintainer edits), else the release tag's - and
+    reloads. If neither is reachable it falls back to selfHeal (missing files
+    only) when the caller passed `files`/`baseUrl`.
+
+    cfg:
+        label, mod, version          REQUIRED
+        workDir                      default getWorkingDirectory()
+        reload                       REQUIRED function
+        manifestUrls                 {branch url, tag url} for lib/<mod>/manifest.lua
+        files, baseUrl, markerDir, reinstallUrl   selfHeal fallback
+        log                          default print
+]]
+function deps.sync(cfg)
+    assert(cfg and cfg.label and cfg.mod and cfg.version and cfg.reload,
+        'akacross.deps.sync: label, mod, version and reload are required')
+    if type(lua_thread) ~= 'table' or type(downloadUrlToFile) ~= 'function' then
+        return false
+    end
+    local log = cfg.log or print
+    local function say(fmt, ...) log(('[%s] ' .. fmt):format(cfg.label, ...)) end
+    local workDir = cfg.workDir or getWorkingDirectory()
+    local libDir = workDir .. '\\lib\\'
+    local stateDir = workDir .. '\\config\\akacross'
+    local statePath = stateDir .. '\\sync.lua'
+    local manifestPath = libDir .. cfg.mod .. '\\manifest.lua'
+
+    local own = deps.loadManifest(manifestPath)
+    if not own or own.version ~= cfg.version then
+        local state = readState(statePath)
+        local key = 'manifest:' .. cfg.mod
+        local urls = cfg.manifestUrls or {}
+        if #urls > 0 and state[key] ~= cfg.version then
+            state[key] = cfg.version
+            createDirectory(stateDir)
+            writeState(statePath, state)
+            say('no manifest for %s %s - fetching it', cfg.mod, cfg.version)
+            local function try(i)
+                if not urls[i] then
+                    say('could not fetch a manifest for %s; repairing missing files only', cfg.version)
+                    cfg.reload()
+                    return
+                end
+                local staging = manifestPath .. '.new'
+                createDirectory(libDir .. cfg.mod)
+                os.remove(staging)
+                local arrived = false
+                downloadUrlToFile(urls[i], staging, function(_, status)
+                    if status == 6 then arrived = true end
+                end)
+                -- A download that never completes (no connection) must fall
+                -- through to the next URL, not leave the mod halted forever.
+                lua_thread.create(function()
+                    local waited = 0
+                    while not arrived and waited < 8000 do
+                        wait(100)
+                        waited = waited + 100
+                    end
+                    if arrived then wait(250) end
+                    local m = arrived and deps.loadManifest(staging)
+                    if m and m.mod == cfg.mod and m.version == cfg.version then
+                        deps.installFile(staging, manifestPath)
+                        say('manifest %s %s installed - reloading', cfg.mod, cfg.version)
+                        cfg.reload()
+                    else
+                        os.remove(staging)
+                        try(i + 1)
+                    end
+                end)
+            end
+            try(1)
+            return true
+        end
+        if cfg.files and cfg.baseUrl and cfg.markerDir then
+            return deps.selfHeal(cfg)
+        end
+        return false
+    end
+
+    local state0 = readState(statePath)
+    if state0['manifest:' .. cfg.mod] then
+        state0['manifest:' .. cfg.mod] = nil
+        writeState(statePath, state0)
+    end
+
+    local manifests = deps.installedManifests(workDir)
+    local found = false
+    for _, m in ipairs(manifests) do if m.mod == cfg.mod then found = true end end
+    if not found then manifests[#manifests + 1] = own end
+
+    local plan = deps.plan(manifests, {
+        libDir = libDir,
+        hashOf = function(path) return deps.fileHash(libDir .. path:gsub('/', '\\'), workDir) end,
+    })
+    deps.flushHashCache()
+    for _, c in ipairs(plan.conflicts) do say('conflict: %s', deps.describeConflict(c)) end
+    for _, row in ipairs(plan.rows) do
+        if row.action == 'modified' then
+            say('lib/%s is modified locally (not %s as published) - left alone; Reinstall replaces it', row.path, tostring(row.version))
+        end
+    end
+
+    -- Loop guard: the same URL twice in a row means the served copy did not
+    -- fix it (a maintainer edit gone wrong, or a cached old file). A file that
+    -- is satisfied again clears its record, so a later problem retries.
+    local state = readState(statePath)
+    local pendingPaths, cleared = {}, false
+    for _, f in ipairs(plan.fetch) do pendingPaths['file:' .. f.path] = true end
+    for key in pairs(state) do
+        if key:find('^file:') and not pendingPaths[key] then state[key] = nil; cleared = true end
+    end
+    if cleared then writeState(statePath, state) end
+    if #plan.fetch == 0 then return false end
+
+    local items, attempted = {}, {}
+    for _, f in ipairs(plan.fetch) do
+        if state['file:' .. f.path] == f.url then
+            say('lib/%s is still unsuitable after fetching %s - not retrying', f.path, f.url)
+        else
+            items[#items + 1] = {url = f.url, target = libDir .. f.path:gsub('/', '\\'), path = f.path, sha256 = f.sha256}
+            attempted[#attempted + 1] = f
+            say('lib/%s %s -> %s (for %s)', f.path, tostring(f.installed or 'missing'), tostring(f.version), f.from)
+        end
+    end
+    if #items == 0 then return false end
+    for _, f in ipairs(attempted) do state['file:' .. f.path] = f.url end
+    createDirectory(stateDir)
+    writeState(statePath, state)
+
+    deps.applyPlan(items, {log = function(s) say('%s', s) end}, function(ok, message)
+        if ok then
+            say('libraries repaired - reloading')
+            cfg.reload()
+        else
+            say('repair failed: %s', message)
+        end
+    end)
+    return true
+end
+
+--[[
+    ASSETS (0.7.0) - the big binary files a mod draws with: autobind's skin
+    atlas, fastmap's map DDS set, hud's weapon icons.
+
+    They were fetched only when MISSING, so a republished atlas never reached
+    an existing install - the failure the fastmap icon-atlas change ran into,
+    where a new DDS layout needs the new DDS. Here they are manifest entries
+    like any other file, keyed by their path under resource/, with a hash and a
+    size, and the hash is what decides: a changed hash is a changed asset and it
+    is fetched again.
+
+    TWO DIFFERENCES FROM LIBRARIES. An asset's hash mismatch means the
+    published file CHANGED (nobody hand-edits a 19 MB atlas), so it updates
+    rather than being reported as locally modified. And an asset may be `lazy`:
+    the skin atlas is 19 MB and is only needed when the Skins window is first
+    opened, so startup plans it but does not fetch it until something asks.
+
+    planAssets(manifest, cfg) -> {rows, fetch, bytes}
+      cfg.resourceDir  where a path resolves (default <workdir>\resource\)
+      cfg.includeLazy  plan lazy assets as fetchable too
+      cfg.only         a single path to consider (the lazy on-demand case)
+      cfg.hashOf(path) installed hash, defaults to the cached file hash
+]]
+function deps.planAssets(manifest, cfg)
+    cfg = cfg or {}
+    local m = deps.checkManifest(manifest)
+    local result = {rows = {}, fetch = {}, bytes = 0}
+    if not m or type(m.assets) ~= 'table' then return result end
+    local workDir = cfg.workDir or getWorkingDirectory()
+    local resourceDir = cfg.resourceDir or (workDir .. '\\resource\\')
+    local hashOf = cfg.hashOf or function(path)
+        return deps.fileHash(resourceDir .. path:gsub('/', '\\'), workDir)
+    end
+
+    local paths = {}
+    for path in pairs(m.assets) do paths[#paths + 1] = path end
+    table.sort(paths)
+
+    for _, path in ipairs(paths) do
+        if not cfg.only or cfg.only == path then
+            local asset = m.assets[path]
+            local target = resourceDir .. path:gsub('/', '\\')
+            local present = not deps.missingOrEmpty(target)
+            local row = {path = path, lazy = asset.lazy and true or false,
+                         size = asset.size, sha256 = asset.sha256, url = asset.url, present = present}
+            local wanted
+            if not present then
+                row.action, wanted = 'install', true
+            elseif asset.sha256 and hashOf(path) ~= asset.sha256 then
+                row.action, wanted = 'update', true
+            else
+                row.action = 'keep'
+            end
+            result.rows[#result.rows + 1] = row
+            if wanted and (cfg.includeLazy or cfg.only or not asset.lazy) then
+                result.fetch[#result.fetch + 1] = {
+                    path = path, url = asset.url, target = target, sha256 = asset.sha256,
+                    size = asset.size, fallback = asset.fallback, asset = true,
+                }
+                result.bytes = result.bytes + (tonumber(asset.size) or 0)
+            end
+        end
+    end
+    return result
+end
+
+--[[
+    ensureAssets(manifest, cfg, onDone) - fetch what planAssets asks for.
+
+    onDone(ok, message, count). A fallback (the PNG beside a DDS) is tried once
+    for an entry whose primary download fails, which is what the old
+    replace=false + fallbackUrl pair did.
+]]
+function deps.ensureAssets(manifest, cfg, onDone)
+    cfg = cfg or {}
+    onDone = onDone or function() end
+    local plan = deps.planAssets(manifest, cfg)
+    deps.flushHashCache()
+    if #plan.fetch == 0 then onDone(true, 'nothing to fetch', 0) return end
+
+    local items = {}
+    for _, f in ipairs(plan.fetch) do
+        items[#items + 1] = {url = f.url, target = f.target, sha256 = f.sha256, asset = f}
+    end
+    deps.applyPlan(items, {log = cfg.log, timeoutMs = cfg.timeoutMs or 300000}, function(ok, message, count)
+        if ok then onDone(true, message, count) return end
+        -- one retry on the fallback variant (DDS -> PNG), if any entry has one
+        local retry = {}
+        local workDir = cfg.workDir or getWorkingDirectory()
+        local resourceDir = cfg.resourceDir or (workDir .. '\\resource\\')
+        for _, f in ipairs(plan.fetch) do
+            if f.fallback then
+                retry[#retry + 1] = {url = f.fallback.url, sha256 = f.fallback.sha256,
+                    target = resourceDir .. tostring(f.fallback.path):gsub('/', '\\')}
+            end
+        end
+        if #retry == 0 then onDone(false, message, count) return end
+        deps.applyPlan(retry, {log = cfg.log, timeoutMs = cfg.timeoutMs or 300000}, function(ok2, msg2, n2)
+            onDone(ok2, ok2 and 'installed the fallback variant' or msg2, n2)
+        end)
+    end)
+end
+
+--[[
+    planRelease(cfg) -> plan with `rows` for every file (what an update or a
+    reinstall of cfg.manifest would do), for an update window to SHOW before
+    anything runs. Same cfg as installRelease; cfg.force reinstalls.
+]]
+function deps.planRelease(cfg)
+    local release, bad = deps.checkManifest(cfg.manifest)
+    if not release then
+        return {ok = false, invalid = bad, rows = {}, fetch = {}, conflicts = {}}
+    end
+    local workDir = cfg.workDir or getWorkingDirectory()
+    local manifests = cfg.others or deps.installedManifests(workDir, cfg.mod)
+    local list = {}
+    for i, m in ipairs(manifests) do list[i] = m end
+    list[#list + 1] = cfg.downgrade and deps.pinOwnFiles(release) or release
+    local libDir = workDir .. '\\lib\\'
+    local plan = deps.plan(list, {
+        libDir = libDir,
+        readMeta = cfg.readMeta,
+        hashOf = cfg.hashOf or function(path)
+            return deps.fileHash(libDir .. path:gsub('/', '\\'), workDir)
+        end,
+        force = cfg.force and cfg.mod or nil,
+    })
+    deps.flushHashCache()
+    return plan
+end
+
+--[[
+    pinOwnFiles(manifest) -> a copy whose requirements on the mod's OWN files
+    (lib/<mod>/...) are EXACT rather than "at least".
+
+    For going BACKWARDS. An entry and its own modules are one set versioned by
+    the release; "at least" would keep the newer modules a later release
+    installed and run an older entry against them, which is the failure the
+    whole manifest exists to prevent. Shared akacross libraries keep `>=`: they
+    do have a compatibility contract, and downgrading one could break another
+    installed mod.
+]]
+function deps.pinOwnFiles(manifest)
+    local own = manifest.mod .. '/'
+    local copy = {}
+    for k, v in pairs(manifest) do copy[k] = v end
+    copy.requires = {}
+    for path, range in pairs(manifest.requires) do
+        local file = manifest.files[path]
+        if path:sub(1, #own) == own and file and file.version then
+            copy.requires[path] = '=' .. file.version
+        else
+            copy.requires[path] = range
+        end
+    end
+    return copy
+end
+
+--[[
+    installRelease(cfg, onDone) - an update, for every mod.
+
+    cfg.manifest   the NEW release's manifest (update.json `modules`, decoded)
+    cfg.mod, cfg.scriptPath, cfg.workDir, cfg.log, cfg.beforeInstall
+    cfg.force      REINSTALL: also refetch this mod's own files that already
+                   fit (see plan); the entry is always refetched
+    cfg.downgrade  going back to an older release: this mod's own files are
+                   pinned to that release's copies (see pinOwnFiles)
+
+    Plans against every OTHER installed mod plus the new manifest, refuses on a
+    conflict (naming it), then stages the libraries, the new manifest.lua and
+    the entry together; the entry installs last. onDone(ok, message).
+]]
+function deps.installRelease(cfg, onDone)
+    local m, bad = deps.checkManifest(cfg.manifest)
+    if not m then onDone(false, 'invalid release manifest: ' .. tostring(bad)) return end
+    if m.mod ~= cfg.mod then onDone(false, 'manifest is for ' .. m.mod) return end
+    if not m.entryUrl then onDone(false, 'manifest has no entryUrl') return end
+
+    local plan = deps.planRelease(cfg)
+    local workDir = cfg.workDir or getWorkingDirectory()
+    local libDir = workDir .. '\\lib\\'
+    if not plan.ok then
+        local lines = {}
+        for _, c in ipairs(plan.conflicts) do lines[#lines + 1] = deps.describeConflict(c) end
+        onDone(false, 'the update cannot be installed without breaking a requirement: ' .. table.concat(lines, '; '))
+        return
+    end
+
+    local items = {}
+    for _, f in ipairs(plan.fetch) do
+        items[#items + 1] = {url = f.url, target = libDir .. f.path:gsub('/', '\\'), sha256 = f.sha256}
+    end
+    items[#items + 1] = {url = m.entryUrl, target = cfg.scriptPath, entry = true, sha256 = m.entrySha256}
+
+    deps.applyPlan(items, {
+        log = cfg.log,
+        beforeInstall = cfg.beforeInstall,
+        validate = function(item, staged)
+            if not item.entry then return true end
+            local text = readAll(staged) or ''
+            if not text:find(m.version, 1, true) then return false, 'entry does not carry ' .. m.version end
+            return true
+        end,
+    }, function(ok, message, count)
+        if ok then
+            createDirectory(libDir .. cfg.mod)
+            deps.writeManifest(libDir .. cfg.mod .. '\\manifest.lua', m)
+        end
+        onDone(ok, message, count)
+    end)
 end
 
 return deps
