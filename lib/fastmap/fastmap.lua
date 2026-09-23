@@ -17,9 +17,9 @@
 ]]
 
 local ffi = require('ffi')
-local imgui = require('mimgui')
+local imgui = require('akacross.mimgui')
 
-local M = { _VERSION = '0.3.0' }
+local M = { _VERSION = '0.3.1' }
 
 -- autobind.capture loads after this module in the entry sequence, so it
 -- can't be top-required here; resolved on first use (a cache hit - the

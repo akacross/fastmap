@@ -1,0 +1,137 @@
+-- Only numbers, strings and JSON cross MoonLoader's separate Lua states.
+local M = {_VERSION = '0.1.1'}
+M.HOST = 'akacross.overlay_host'
+
+function M.new(name, priority, env)
+    env = env or {}
+    local owner = env.owner
+    local find = env.find or function() return script.find(M.HOST) end
+    local clock = env.clock or os.clock
+    local frame = env.frame or function() return require('memory').getuint32(0xB7CB4C) end
+    local encode = env.encode or encodeJson
+    local connect = env.connect or function()
+        return import(getWorkingDirectory() .. '\\lib\\akacross\\overlay_host.lua')
+    end
+    local log = env.log or print
+    local reported = false
+    local function failed(reason)
+        if not reported then
+            log('[overlays] ' .. name .. ': drawing locally; central renderer unavailable: ' .. tostring(reason))
+            reported = true
+        end
+    end
+    local api, hostId, retry = nil, nil, 0
+    local client = {}
+
+    function client:ready()
+        if not owner then
+            if type(thisScript) ~= 'function' then return false end
+            owner = thisScript()
+        end
+        local host = find()
+        if api and host and host.id == hostId then return true end
+        api, hostId = nil, nil
+        if clock() < retry then return false end
+        retry = clock() + 2
+        local ok, found, reason = pcall(connect)
+        host = find()
+        if ok and found and host then
+            api, hostId = found, host.id
+            return true
+        end
+        failed(ok and (reason or 'owner script not running') or found)
+        return false
+    end
+
+    function client:submit(backend, commands)
+        if not self:ready() then return false end
+        local ok, result = pcall(function()
+            return api.submit(owner.id, owner.path, name, frame(), priority or 0,
+                backend, encode(commands))
+        end)
+        if not ok or result ~= true then
+            api, hostId = nil, nil
+            retry = clock() + 2
+            failed(ok and 'submission rejected' or result)
+            return false
+        end
+        reported = false
+        return true
+    end
+    --[[
+        Window layering. `submit` ships primitives for the host to draw;
+        these two do NOT - a window is drawn by its own script, and all the
+        host does is arbitrate who stands down. See akacross.overlay_windows.
+
+        declare(stream, layer, rect, visible) publishes where a window is.
+        `rect` is {x, y, w, h}; pass visible = false (rect optional) the frame
+        it closes, so it retires at once instead of expiring.
+    ]]
+    function client:declare(stream, layer, rect, visible)
+        if not self:ready() then return false end
+        local r = rect or {x = 0, y = 0, w = 0, h = 0}
+        local ok, result = pcall(function()
+            return api.declare(owner.id, owner.path, stream, frame(), layer,
+                r.x, r.y, r.w, r.h, visible and 1 or 0)
+        end)
+        if not ok or result ~= true then
+            api, hostId = nil, nil
+            retry = clock() + 2
+            failed(ok and 'declaration rejected' or result)
+            return false
+        end
+        return true
+    end
+
+    --- The stream on top of this window, or nil when it is clear to draw.
+    --- Unavailable host means nil: drawing is the safe failure, not hiding.
+    function client:occluder(stream)
+        if not self:ready() then return nil end
+        local ok, result = pcall(function()
+            return api.occluder(owner.id, stream, frame())
+        end)
+        if not ok or type(result) ~= 'string' or result == '' then return nil end
+        return result
+    end
+
+    --- Hand this script's finished frame to the host to draw. `ptr` is an
+    --- ImDrawData* as an integer; it is only valid for this present.
+    function client:present(layer, ptr, imguiVersion)
+        if not api then return false end
+        local ok, result = pcall(function()
+            return api.present(owner.id, owner.path, layer, ptr, imguiVersion)
+        end)
+        return ok and result == true
+    end
+
+    --- Was this stream genuinely the window clicked at (x, y)? Focus is
+    --- per-context, so only the host can tell the real winner from the
+    --- several scripts that each saw the same click. Returns the raise number
+    --- the host assigned, or nil if another script won it.
+    function client:focusAt(stream, x, y)
+        if not api then return nil end
+        local ok, result = pcall(function()
+            return api.focusAt(owner.id, owner.path, stream, x, y)
+        end)
+        if not ok or type(result) ~= 'number' or result <= 0 then return nil end
+        return result
+    end
+
+    --- Bring this stream's script forward unconditionally: a window opened or
+    --- focused by code, where there is no click for focusAt to arbitrate.
+    --- Returns the raise number, or nil when the host is older and lacks it.
+    function client:raise(stream)
+        if not api or type(api.raise) ~= 'function' then return nil end
+        local ok, result = pcall(function()
+            return api.raise(owner.id, owner.path, stream)
+        end)
+        if not ok or type(result) ~= 'number' or result <= 0 then return nil end
+        return result
+    end
+
+    --- True once the host is reachable, without forcing a connect attempt.
+    function client:connected() return api ~= nil end
+
+    return client
+end
+return M

@@ -24,9 +24,9 @@
     load-time constants and explicit rebuilds only.
 ]]
 
-local M = { _VERSION = '0.1.0' }
+local M = { _VERSION = '0.1.1' }
 
-local imgui = require('mimgui')
+local imgui = require('akacross.mimgui')
 
 -- Reference resolution the existing pixel constants were designed for. At
 -- exactly this resolution the factor is 1.0 (safety anchor: no visual change).

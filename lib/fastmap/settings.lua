@@ -5,43 +5,23 @@
     renderGpsSettings with the same controls and tooltips. The map half is two
     renderers now, one per map, since the two share no settings.
 
-    Like driving.settings, this deliberately does not pull in
-    autobind/ui/{style,widgets}: it needs checkboxes, sliders and a colour
-    picker, not the icon set and colour tables those bring with them.
-    editColor is twenty lines and lives here.
+    Like driving.settings, this does not pull in autobind/ui/{style,widgets};
+    the small shared akacross.ui module supplies the colour editor.
 
     FastMap and Gps are read as globals at call time, as they were under
     autobind; the entry owns them.
 ]]
 
-local M = { _VERSION = '0.2.0' }
+local M = { _VERSION = '0.2.1' }
 
-local imgui = require('mimgui')
+local imgui = require('akacross.mimgui')
 local scaleM = require('akacross.scale')
 local imgui_funcs = require('akacross.imgui_funcs')
 local style = require('akacross.style')
 local ifaceM = require('akacross.interface')  -- the Interface tab, shared with driving
+local uiM = require('akacross.ui')
 
 local new = imgui.new
-
--- Same helper as driving.settings: ImGui edits a float[4], the config holds an
--- ImVec4, so the buffer syncs in before the widget and back out only on change.
-local function editColor(label, buffer, colorVec, displayLabel, useAlpha)
-    local changed = false
-    buffer[0], buffer[1], buffer[2] = colorVec.x, colorVec.y, colorVec.z
-    if useAlpha then buffer[3] = colorVec.w end
-    local flags = imgui.ColorEditFlags.NoInputs + imgui.ColorEditFlags.NoLabel
-        + (useAlpha and imgui.ColorEditFlags.AlphaBar or 0)
-    local fn = useAlpha and imgui.ColorEdit4 or imgui.ColorEdit3
-    if fn(label .. displayLabel, buffer, flags) then
-        colorVec.x, colorVec.y, colorVec.z = buffer[0], buffer[1], buffer[2]
-        if useAlpha then colorVec.w = buffer[3] end
-        changed = true
-    end
-    imgui.SameLine()
-    imgui.Text(displayLabel)
-    return changed
-end
 
 -- Allocated once, not per frame.
 local fastmapBorderClr  = new.float[4](0, 0, 0, 0)
@@ -76,6 +56,7 @@ end
 local keybindsM = require('akacross.keybinds')
 
 M.captureKey = keybindsM.captureKey
+M.captureMessage = keybindsM.captureMessage
 M.isCapturing = keybindsM.isCapturing
 M.renderKeybinds = keybindsM.render
 
@@ -186,7 +167,7 @@ local function renderFullMapSettings()
     style.endLabelled()
     imgui_funcs.CustomTooltip("Extra pixels added to each map icon.\nThis used to be the same number as the border thickness, so thickening the frame grew every icon with it.")
 
-    editColor('##FastMap Border Color Editor', fastmapBorderClr, FastMap.BorderColor, "Border colour", true)
+    uiM.editColor('##FastMap Border Color Editor', fastmapBorderClr, FastMap.BorderColor, "Border colour", true)
 
     markerSizes("FastMap", FastMap.IconSizes)
 end
@@ -244,7 +225,7 @@ local function renderMiniMapSettings()
     style.endLabelled()
     imgui_funcs.CustomTooltip("Extra pixels added to each mini map icon.")
 
-    editColor('##MiniMap Border Color Editor', minimapBorderClr, FastMap.MiniMapBorderColor, "Border colour", true)
+    uiM.editColor('##MiniMap Border Color Editor', minimapBorderClr, FastMap.MiniMapBorderColor, "Border colour", true)
 
     markerSizes("MiniMap", FastMap.MiniMapIconSizes)
 end
@@ -449,9 +430,9 @@ local function renderGpsRouteLine()
     imgui.SliderFloat("##Gps3DDist", Gps.Draw3DMaxDist, 50.0, 600.0, "%.0f units")
     style.endLabelled()
 
-    editColor('##Gps Route Color Editor', gpsRouteClr, Gps.RouteColor, "Route", true)
+    uiM.editColor('##Gps Route Color Editor', gpsRouteClr, Gps.RouteColor, "Route", true)
     imgui.SameLine()
-    editColor('##Gps Outline Color Editor', gpsOutlineClr, Gps.RouteOutlineColor, "Outline", true)
+    uiM.editColor('##Gps Outline Color Editor', gpsOutlineClr, Gps.RouteOutlineColor, "Outline", true)
     imgui.ComboStr("##GpsUnits", Gps.Units, "Metric\0Imperial\0\0")
     imgui_funcs.CustomTooltip("Display units for distance. Everything internal stays in world units.")
 end

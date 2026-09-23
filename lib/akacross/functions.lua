@@ -1,5 +1,5 @@
 local extra_funcs = {}
-extra_funcs._VERSION = '0.1.0'
+extra_funcs._VERSION = '0.2.0'  -- 0.2.0: setBuffer, the one safe string-into-char-buffer write
 extra_funcs.__index = extra_funcs
 
 setmetatable(extra_funcs, { __index = _G })
@@ -74,6 +74,43 @@ function deepCopyCdata(original)
     end
     setmetatable(copy, getmetatable(original))
     return copy
+end
+
+--[[
+    A Lua string into a fixed char buffer: bounded at both ends, and always
+    NUL-terminated.
+
+    `ffi.copy(dst, src, n)` with a STRING source copies exactly n bytes FROM
+    THE STRING, so the shape this replaces -
+
+        copy(element.align, "left", sizeof(element.align))   -- sizeof is 32
+
+    - reads twenty-eight bytes past the end of a four-byte string. It survives in
+    practice only because LuaJIT interns strings with a trailing NUL and some
+    slack behind them, which is not a guarantee about anything. It also never
+    clears the tail, so a longer previous value leaves trailing bytes in the
+    buffer behind the new one.
+
+    The two-argument `copy(dst, src)` form has the other half of the problem:
+    it copies #src + 1 bytes, which is safe to READ but writes past `dst` the
+    moment the string is longer than the buffer.
+
+    Zeroing first and copying at most sizeof(buf) - 1 bytes closes both: never
+    a read past `text`, never a write past `buf`, never a stale tail. Same
+    discipline as lib/hud/widgets.lua's textBuf, which is where it was already
+    written correctly.
+
+    Extra arguments are ignored on purpose - `setBuffer(buf, s:gsub(...))` is a
+    natural call site and gsub returns a second value.
+]]
+function setBuffer(buf, text)
+    local size = ffi.sizeof(buf)
+    ffi.fill(buf, size, 0)
+    text = text ~= nil and tostring(text) or ''
+    local n = #text
+    if n > size - 1 then n = size - 1 end
+    if n > 0 then ffi.copy(buf, text, n) end
+    return buf
 end
 
 function checkChatDialogScoreboardConsolePause(chat, dialog, scoreboard, console, pause)

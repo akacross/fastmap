@@ -75,9 +75,9 @@
     pointer is where it belongs; second-guessing that just fought with them.
 ]]
 
-local M = { _VERSION = '0.2.2' }
+local M = { _VERSION = '0.2.3' }
 
-local imgui = require 'mimgui'
+local imgui = require 'akacross.mimgui'
 local bit   = require 'bit'
 
 -- tunables (safe to change from setup())

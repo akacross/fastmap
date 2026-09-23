@@ -26,9 +26,9 @@
 ]]
 
 local ffi = require('ffi')
-local imgui = require('mimgui')
+local imgui = require('akacross.mimgui')
 
-local M = { _VERSION = '0.1.0' }
+local M = { _VERSION = '0.1.1' }
 
 local sin, cos, sqrt, floor, min, max = math.sin, math.cos, math.sqrt, math.floor, math.min, math.max
 

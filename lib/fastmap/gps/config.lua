@@ -16,10 +16,10 @@
     gps.json. Fields REMOVED from here are dropped on the next save.
 ]]
 
-local imgui = require('mimgui')
+local imgui = require('akacross.mimgui')
 local new = imgui.new
 
-local M = { _VERSION = '0.1.0' }
+local M = { _VERSION = '0.1.1' }
 
 -- Bumped whenever a field changes meaning (not when one is merely added).
 -- M.migrate rewrites an older on-disk config to the current meaning.

@@ -15,9 +15,9 @@
     factor. Fractions (alignment, alpha) are unitless and stay as-is.
 ]]
 
-local M = { _VERSION = '0.8.0' }
+local M = { _VERSION = '0.10.1' }
 
-local imgui = require('mimgui')
+local imgui = require('akacross.mimgui')
 local scaleM = require('akacross.scale')
 -- for TextColoredRGB: window titles carry {RRGGBB} tokens. imgui_funcs requires
 -- only mimgui, so this adds no cycle.
@@ -634,6 +634,75 @@ function M.tabs(list, activeIndex)
     imgui.PopID()
     state.active = selected
     return selected
+end
+
+--[[
+    tabBodySize([minDesign]) -> ImVec2 for a tab's child body.
+
+    Height MEASURED, never guessed. Inside a tab item GetContentRegionAvail is
+    already past the title bar and the tab strip, so the only thing left to
+    reserve is one footer row - a button, the spacing above it and the window
+    padding under it - and whatever remains is the body.
+
+    BOTH WAYS OF GUESSING IT HAVE ALREADY BEEN TRIED HERE, and the notes the
+    copies left behind are worth keeping in the one place that still does the
+    work. fastmap subtracted guessed title/tab/footer offsets and its footer
+    buttons were clipped off the bottom edge the moment the theme changed a
+    padding value. autobind reserved nothing at all and hard-coded a 278px
+    body, which left dead space under the page at one UI scale and clipped it
+    at another. Every number this needs is available from ImGui at the moment
+    it is needed, so none of them are written down.
+
+    THIS WAS TEN COPIES. Every settings panel in the family needs the same
+    number and each one grew its own private version of these six lines:
+    autobind, hud, wanted, vstorage, driving, fastmap, sensitivity,
+    snipertoys, gamesettings and scriptHelper. Nine were identical to the
+    character; snipertoys' had drifted, mutating the vector GetContentRegionAvail
+    returned instead of a reused one and leaving x at the available width
+    rather than 0 (BeginChild reads both as "full width", so it looked the
+    same and was not the same code). Ten copies of a layout rule is how a
+    family of panels stops lining up.
+
+    The 120px floor is a design-px minimum, scaled like every other metric
+    here: a window dragged short enough that the footer would eat the body
+    gets a scrolling body instead of a negative one.
+
+    THE ARGUMENT IS GUARDED because this is meant to be handed straight to
+    tabBodies, which calls `bodySize(tab)` - the tab table would otherwise
+    land in minDesign and fault inside scaleM.i. Anything that is not a
+    number means "the default".
+
+    One reused vector, like the copies it replaces: every caller feeds the
+    result to BeginChild on the spot and none of them hold it.
+]]
+local tabBody = ImVec2(0, 0)
+local TAB_BODY_MIN = 120
+
+function M.tabBodySize(minDesign)
+    if type(minDesign) ~= 'number' then minDesign = TAB_BODY_MIN end
+    local avail = imgui.GetContentRegionAvail()
+    local st = imgui.GetStyle()
+    local footer = imgui.GetFrameHeightWithSpacing() + st.ItemSpacing.y + st.WindowPadding.y
+    tabBody.x = 0
+    tabBody.y = math.max(avail.y - footer, scaleM.i(minDesign))
+    return tabBody
+end
+
+-- Native tab bar whose entries own child bodies. `bodySize` may be an ImVec2
+-- or a function evaluated only for the visible tab.
+function M.tabBodies(id, childPrefix, list, bodySize)
+    if not imgui.BeginTabBar(id) then return end
+    for _, tab in ipairs(list) do
+        if imgui.BeginTabItem(tab.label or tab.title or '?') then
+            local size = type(bodySize) == 'function' and bodySize(tab) or bodySize
+            if imgui.BeginChild(childPrefix .. tostring(tab.id or tab.label), size, false) then
+                tab.draw()
+            end
+            imgui.EndChild()
+            imgui.EndTabItem()
+        end
+    end
+    imgui.EndTabBar()
 end
 
 --[[

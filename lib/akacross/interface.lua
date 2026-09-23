@@ -46,9 +46,9 @@
     it straight back over the defaults.
 ]]
 
-local M = { _VERSION = '0.1.0' }
+local M = { _VERSION = '0.1.1' }
 
-local imgui = require('mimgui')
+local imgui = require('akacross.mimgui')
 local scaleM = require('akacross.scale')
 local imgui_funcs = require('akacross.imgui_funcs')
 local style = require('akacross.style')

@@ -16,8 +16,13 @@
     below is there because that DLL is optional and an install without it must
     still verify its downloads.
 
-    FILES ARE STREAMED in 64 KB chunks, so hashing a 20 MB asset does not build
-    a 20 MB Lua string first.
+    FILES ARE STREAMED in 64 KB chunks ON THE PURE-LUA BACKEND, so hashing a
+    20 MB asset there never builds a 20 MB Lua string. The crypto_lua backend
+    CANNOT: the DLL exports a one-shot `sha256(string)` with no
+    init/update/final, so that path reads the file whole and hands it over in
+    one piece. See M.file for the note on what that costs and what would fix
+    it. This said "files are streamed" flatly, which was true of the fallback
+    and never of the backend that ships.
 
         local hash = require('akacross.hash')
         hash.sha256('abc')          -> 'ba7816bf...'
@@ -25,7 +30,7 @@
         hash.backend()              -> 'crypto_lua' | 'lua'
 ]]
 
-local M = { _VERSION = '0.1.0' }
+local M = { _VERSION = '0.1.1' }
 
 local bit = require('bit')
 local band, bor, bxor, bnot = bit.band, bit.bor, bit.bxor, bit.bnot
@@ -162,26 +167,40 @@ function M.sha256(data)
     return M.new():update(data or ''):final()
 end
 
---- hex, size for a file, or nil when it cannot be read. Streamed, so a big
---- asset never becomes a big Lua string.
+--[[
+    hex, size for a file, or nil when it cannot be read.
+
+    TWO BACKENDS, AND ONLY ONE OF THEM STREAMS. The pure-Lua fallback hashes
+    in 64 KB blocks and never holds more than one of them, because State is
+    incremental. crypto_lua is not: the DLL exports `sha256(string)` and
+    nothing else - no init/update/final - so the native path has to hand it
+    the whole file in one string. Checked against the DLL's own Lua surface
+    (aes_*, base64_*, hex_*, sha1, sha256), not assumed.
+
+    ponytail: the native path's peak memory IS the file size - 22 MB for the
+    skin atlas, inside a 32-bit game process. Accepted because the
+    alternative is worse: routing big files through the Lua fallback to save
+    the allocation trades one 22 MB string for a pure-LuaJIT hash of 22 MB,
+    which is orders of magnitude slower on the thread that asked. The upgrade
+    is an incremental sha256 exported from crypto_lua; then this branch feeds
+    it the same 64 KB blocks the fallback already uses and the difference
+    disappears.
+
+    It previously read those blocks into a table and concatenated them, which
+    cost the file size TWICE at peak - once in the chunks, once in the joined
+    result - to reach the same single string. One read, one allocation.
+]]
 function M.file(path)
     local f = io.open(path, 'rb')
     if not f then f = io.open((tostring(path):gsub('\\', '/')), 'rb') end
     if not f then return nil end
-    local size = 0
     if native then
-        -- one call, but still read in chunks so the concat is the only copy
-        local parts = {}
-        while true do
-            local chunk = f:read(65536)
-            if not chunk or #chunk == 0 then break end
-            size = size + #chunk
-            parts[#parts + 1] = chunk
-        end
+        local data = f:read('*a') or ''
         f:close()
-        return native(concat(parts)), size
+        return native(data), #data
     end
     local st = M.new()
+    local size = 0
     while true do
         local chunk = f:read(65536)
         if not chunk or #chunk == 0 then break end

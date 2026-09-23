@@ -9,9 +9,9 @@
     Every new mod split out of autobind would have made it four. See
     docs/SHARED_RUNTIME.md.
 
-    This is tier 0: resolve, report, and fail readably. It does NOT download,
-    version-check or self-heal; that is tier 1, still living inline in
-    autobind.lua.
+    Tier 0 resolves, reports, and fails readably. The later tiers in this same
+    module download, self-heal, resolve release manifests, and expose prepare()
+    so entry scripts share the sync-then-load startup policy as well.
 
     USAGE
     -----
@@ -19,7 +19,7 @@
 
         local M, report = deps.load({
             {name = 'moonloader', var = 'moonloader'},
-            {name = 'mimgui',     var = 'imgui'},
+            {name = 'akacross.mimgui',     var = 'imgui'},
             {name = 'fAwesome5',  var = 'fa', required = false},
         }, {label = 'AFPS'})
 
@@ -36,7 +36,7 @@
 ]]
 
 local deps = {}
-deps._VERSION = '0.7.0'
+deps._VERSION = '0.8.2'  -- 0.8.1: planAssets persists the hashes it computed
 
 -- Colour of the in-chat fatal notice. Matches what autofps used before this
 -- module existed.
@@ -1447,6 +1447,31 @@ function deps.sync(cfg)
 end
 
 --[[
+    prepare(cfg) -> modules, report, repairing
+
+    Shared entry-point startup policy. Callers provide only release data and
+    their dependency manifest; this function owns the repeated "sync first,
+    then load" control flow. When `repairing` is true the caller must park its
+    main coroutine because sync will reload the script after the repair.
+
+    cfg accepts every deps.sync option plus:
+        dependencies   REQUIRED  manifest passed to deps.load
+        loadOptions              optional deps.load options; label defaults
+                                 to cfg.label
+]]
+function deps.prepare(cfg)
+    assert(cfg and cfg.dependencies,
+        'akacross.deps.prepare: dependencies are required')
+
+    if deps.sync(cfg) then return nil, nil, true end
+
+    local loadOptions = cfg.loadOptions or {}
+    if loadOptions.label == nil then loadOptions.label = cfg.label end
+    local modules, report = deps.load(cfg.dependencies, loadOptions)
+    return modules, report, false
+end
+
+--[[
     ASSETS (0.7.0) - the big binary files a mod draws with: autobind's skin
     atlas, fastmap's map DDS set, hud's weapon icons.
 
@@ -1509,6 +1534,22 @@ function deps.planAssets(manifest, cfg)
             end
         end
     end
+    --[[
+        PERSIST WHAT THIS PASS HASHED, here rather than at the call sites.
+
+        Hashing an asset is the expensive thing this function does - the skin
+        atlas is 22 MB, read whole - and fileHash only keeps the result if
+        somebody writes the cache back. planRelease and sync each flush at the
+        end of themselves for exactly that reason; planAssets was the one that
+        left it to its caller, and of the two callers only ensureAssets
+        remembered. The other is the update window's preview, which runs on
+        the RENDER THREAD, so every session re-hashed the atlas the first time
+        that page was opened and then threw the answer away.
+
+        Free when nothing was hashed: flushHashCache returns immediately
+        unless the cache is dirty, which an injected cfg.hashOf never makes it.
+    ]]
+    deps.flushHashCache()
     return result
 end
 
@@ -1522,8 +1563,8 @@ end
 function deps.ensureAssets(manifest, cfg, onDone)
     cfg = cfg or {}
     onDone = onDone or function() end
+    -- planAssets flushes its own hash cache now, like planRelease does.
     local plan = deps.planAssets(manifest, cfg)
-    deps.flushHashCache()
     if #plan.fetch == 0 then onDone(true, 'nothing to fetch', 0) return end
 
     local items = {}

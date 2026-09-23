@@ -1,8 +1,8 @@
 local imgui_funcs = {}
-imgui_funcs._VERSION = '0.2.2'  -- 0.2.2: added mouseCapture/mouseAllUp/mouseCaptureReset
+imgui_funcs._VERSION = '0.2.5'  -- 0.2.4: segment text is an argument, never a printf format
 imgui_funcs.__index = imgui_funcs
 
-local imgui = require("mimgui")
+local imgui = require("akacross.mimgui")
 
 local tempOffset = imgui.ImVec2(0, 0)
 local currentlyDragging = nil
@@ -11,8 +11,15 @@ local offset = imgui.ImVec2(0, 0)
 local boxPos = imgui.ImVec2(0, 0)
 local newBoxPos = imgui.ImVec2(0, 0)
 
-function imgui_funcs.handleWindowDragging(menuId, pos, size, pivot, borderSize, mousePos, screenRes, dragging, titlebarHeight)
+-- canStart is supplied by the registry after ImGui resolves window occlusion.
+-- Omitted for older callers; existing captures still move when it is false.
+-- Fourth result is true only on the capture edge, for one focus request.
+function imgui_funcs.handleWindowDragging(menuId, pos, size, pivot, borderSize, mousePos, screenRes, dragging, titlebarHeight, canStart)
+    if not imgui.IsMouseDown(0) then
+        imgui_funcs.resetCurrentWindowDragging()
+    end
     if not dragging then
+        imgui_funcs.resetCurrentWindowDragging(menuId)
         return false, pos.x, pos.y
     end
 
@@ -24,9 +31,11 @@ function imgui_funcs.handleWindowDragging(menuId, pos, size, pivot, borderSize, 
     local inDragZone = mousePos.x >= boxPos.x and mousePos.x <= boxPos.x + size.x and
                        mousePos.y >= boxPos.y and mousePos.y <= boxPos.y + (titlebarHeight == -1 and size.y or titlebarHeight)
 
-    if inDragZone then
-        if imgui.IsMouseClicked(0) and not imgui.IsAnyItemHovered() then
+    local started = false
+    if inDragZone and canStart ~= false and currentlyDragging == nil then
+        if imgui.IsMouseClicked(0) and not imgui.IsAnyItemHovered() and not imgui.IsAnyItemActive() then
             currentlyDragging = menuId
+            started = true
             tempOffset.x = mousePos.x - boxPos.x
             tempOffset.y = mousePos.y - boxPos.y
         end
@@ -44,14 +53,15 @@ function imgui_funcs.handleWindowDragging(menuId, pos, size, pivot, borderSize, 
             newBoxPos.x = math.max(borderSize / 2, math.min(newBoxPos.x, screenRes.x - size.x - borderSize / 2 + 0.5))
             newBoxPos.y = math.max(borderSize / 2, math.min(newBoxPos.y, screenRes.y - size.y - borderSize / 2 + 0.5))
 
-            return true, newBoxPos.x + offset.x, newBoxPos.y + offset.y
+            return true, newBoxPos.x + offset.x, newBoxPos.y + offset.y, started
         end
     end
 
     return false, pos.x, pos.y
 end
 
-function imgui_funcs.resetCurrentWindowDragging()
+function imgui_funcs.resetCurrentWindowDragging(menuId)
+    if menuId ~= nil and currentlyDragging ~= menuId then return end
     currentlyDragging = nil
     tempOffset.x = 0
     tempOffset.y = 0
@@ -131,22 +141,42 @@ local outlinePos = imgui.ImVec2(0, 0)
     one. If it ever needs to be optional it should be a style setting, not a
     reading of an unrelated game option.
 ]]
+--[[
+    THE SEGMENT IS AN ARGUMENT, NEVER THE FORMAT STRING.
+
+    mimgui binds TextColored straight through to the C variadic
+    `igTextColored(const ImVec4 col, const char* fmt, ...)` (lib/mimgui/
+    imgui.lua: `M.TextColored = lib.igTextColored`), so the second parameter
+    IS a printf format. Passing `str` there hands arbitrary text to a
+    conversion parser: every one of these five draws would read a `%s` in the
+    string as a directive and go looking for an argument nobody pushed.
+
+    Everything this function draws is user- or server-supplied. TextColoredRGB
+    is what CustomTooltip renders with, and the tooltips carry vehicle names,
+    place names and player names straight off the server; autobind's locker
+    panel formats free text into it at lockers.lua:651 and :777. A player
+    called `100%s` was all it took.
+
+    The rest of this runtime already had the rule - vstorage.panel's cell()
+    and scriptHelper's row text both pass "%s" and say why - and this is the
+    shared function the rule was missing from.
+]]
 local function drawTextSegment(str, color)
     local pos = imgui.GetCursorPos()
     outlinePos.x, outlinePos.y = pos.x + 1, pos.y
     imgui.SetCursorPos(outlinePos)
-    imgui.TextColored(BLACK_OUTLINE, str)
+    imgui.TextColored(BLACK_OUTLINE, '%s', str)
     outlinePos.x = pos.x - 1
     imgui.SetCursorPos(outlinePos)
-    imgui.TextColored(BLACK_OUTLINE, str)
+    imgui.TextColored(BLACK_OUTLINE, '%s', str)
     outlinePos.x, outlinePos.y = pos.x, pos.y + 1
     imgui.SetCursorPos(outlinePos)
-    imgui.TextColored(BLACK_OUTLINE, str)
+    imgui.TextColored(BLACK_OUTLINE, '%s', str)
     outlinePos.y = pos.y - 1
     imgui.SetCursorPos(outlinePos)
-    imgui.TextColored(BLACK_OUTLINE, str)
+    imgui.TextColored(BLACK_OUTLINE, '%s', str)
     imgui.SetCursorPos(pos)
-    imgui.TextColored(color, str)
+    imgui.TextColored(color, '%s', str)
 end
 
 -- cache entry: { segments = {str1, color1, str2, color2, ...} (flat pairs),

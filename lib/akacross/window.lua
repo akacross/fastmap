@@ -26,12 +26,14 @@
 
     USAGE
     -----
-        local windows = require('akacross.window').new{
+        local windowM = require('akacross.window')
+        local windows = windowM.new{
             screenRes = screenRes,   -- live vector, updated on resolution change
             mousePos  = mousePos,    -- live vector, updated per frame
         }
 
         windows:add('Speedometer', {
+            role       = windowM.ROLE_OVERLAY,
             open       = new.bool(true),
             conditions = function() return speedo.shouldRender() end,
             pos        = Windows.positions.Speedometer,
@@ -51,8 +53,9 @@
         -- inside your OnFrame:
         windows:render()
 
-        -- Escape closes the top menu instead of opening the game's pause
-        -- screen. render() does the closing; the one line the script owes is
+        -- Escape closes the focused menu instead of opening the game's pause
+        -- screen. render() resolves the close after refreshing ImGui focus;
+        -- the one line the script owes is
         -- the message hook, because MoonLoader only gives it to the script:
         function onWindowMessage(msg, wparam, lparam)
             if windowM.escapeKey(msg, wparam, lparam) then return end
@@ -68,9 +71,10 @@
 ]]
 
 local window = {}
-window._VERSION = '0.4.1'
+window._VERSION = '0.5.2'
 
-local imgui = require('mimgui')
+local imgui = require('akacross.mimgui')
+local bit = require('bit')
 local imgui_funcs = require('akacross.imgui_funcs')
 --[[
     akacross.style, for the default title bar only (0.3.0).
@@ -104,6 +108,39 @@ window.OVERLAY_FLAGS = imgui.WindowFlags.NoTitleBar
     + imgui.WindowFlags.NoScrollbar
     + imgui.WindowFlags.NoCollapse
     + imgui.WindowFlags.NoSavedSettings
+
+-- `overlay` on existing specs is a visual setting: false paints title chrome,
+-- true does not. It cannot also describe interaction (FastMap is visually an
+-- overlay but is a full interactive window), so focus policy has its own,
+-- deliberately static role.
+window.ROLE_WINDOW = 'window'
+window.ROLE_OVERLAY = 'overlay'
+
+--[[
+    Layers. One number space shared with the central overlay renderer's text
+    streams, so `/overlaylayer` retunes a window and a HUD element the same
+    way. Higher draws nearer the viewer.
+
+    The two defaults reproduce exactly what the old two-pass render did -
+    passive overlays under interactive windows - so a caller that sets no
+    layer sees no change. LAYER_TOP is for a window that claims the screen
+    while it is up, such as fastmap's full map.
+
+    Equal layers never displace each other, which is what keeps every menu
+    coexisting: they all sit on LAYER_WINDOW unless someone says otherwise.
+]]
+-- Under everything, for a passive backdrop that should never come forward:
+-- fastmap's minimap, and anything else that is scenery rather than a thing you
+-- interact with.
+window.LAYER_BOTTOM = 0
+window.LAYER_OVERLAY = 100
+window.LAYER_WINDOW = 500
+window.LAYER_TOP = 900
+
+local OVERLAY_FOCUS_FLAGS = imgui.WindowFlags.NoFocusOnAppearing
+    + imgui.WindowFlags.NoBringToFrontOnFocus
+    + imgui.WindowFlags.NoNavFocus
+    + imgui.WindowFlags.NoMouseInputs
 
 -- ---------------------------------------------------------------------------
 -- Escape closes the menu
@@ -157,7 +194,8 @@ end
         windowM.addEscape(function() return menu.settings.window[0] end,
                           function() menu.settings.window[0] = false end)
 
-    Later registrations are asked first, so whatever was opened last wins.
+    Later registrations are asked first. A manual closer should therefore make
+    `armed` include its own focus test, as the CarbCrosshair window does.
 ]]
 function window.addEscape(armed, close)
     closers[#closers + 1] = {armed = armed, close = close}
@@ -218,11 +256,10 @@ end
 --[[
     escapeTick() -> closed something
 
-    Once per frame, from wherever the script draws. Registry:render() calls it,
-    so a mod that renders through the registry needs nothing here either -
-    unless it wants the return value, which is the cue to recompute anything
-    that tracks what is open (akacross.cursor, typically) on this frame rather
-    than on the manager's next tick.
+    Once per frame, after the script has asked ImGui which root window is
+    focused. Registry:render() does that ordering itself, so a mod that renders
+    through the registry needs nothing here either. Its second return value is
+    the same close result, useful for immediately refreshing akacross.cursor.
 ]]
 function window.escapeTick()
     if escapeAt == 0 then return false end
@@ -321,11 +358,15 @@ function window.new(cfg)
         onError = cfg.onError,
         onTitleBar = cfg.onTitleBar,
         order = {},
+        overlays = {},
+        windows = {},
+        drawOrder = {},   -- `order` sorted by layer; see _rebuildDrawOrder
         entries = {},
         pusher = newPusher(),
         errorSeen = {},   -- dedup for per-frame draw errors
+        focused = nil,    -- interactive window focused on the last frame
     }, Registry)
-    -- Escape closes the top menu of this registry. Added here rather than
+    -- Escape closes the focused menu of this registry. Added here rather than
     -- asked for, because every window a mod registers already declares whether
     -- it is a menu (see escapeTarget) - there is nothing left for the caller
     -- to decide.
@@ -369,7 +410,14 @@ end
     Required: open (bool cdata), pos (vector), pivot (vector)
     Optional: conditions, size, sizer, draw, style, title, flags, dragging,
               titlebarHeight, borderSize, overlay, allowCursor, allowInput,
-              lockPlayer, onOpen, onClose, escape, onEscape
+              lockPlayer, onOpen, onClose, escape, onEscape, role
+
+    role = 'window' participates in focus, comes forward when opened/dragged,
+    and can be closed by Escape. role = 'overlay' is passive display chrome:
+    it does not take mouse/nav focus, rise above real windows, or take Escape.
+    Custom registry dragging still works because it hit-tests the global mouse,
+    outside ImGui's window input dispatch. `role` is separate from the older
+    `overlay` bool, which only selects title chrome.
 
     onOpen/onClose fire on the EDGE of visible() - once when the window becomes
     visible, once when it stops. Windows routinely need per-open setup and
@@ -391,10 +439,201 @@ function Registry:add(name, spec)
     spec.size = spec.size or imgui.ImVec2(0, 0)
     spec.flags = spec.flags or window.OVERLAY_FLAGS
     spec.conditions = spec.conditions or function() return true end
+    -- Backward-compatible inference for callers not converted yet. Cursor or
+    -- an explicit Escape policy means interaction; otherwise it is display.
+    local cursorEnabled = spec.allowCursor
+        and (type(spec.allowCursor) == 'boolean' and spec.allowCursor or spec.allowCursor[0])
+    spec.role = spec.role or ((cursorEnabled or spec.escape ~= nil)
+        and window.ROLE_WINDOW or window.ROLE_OVERLAY)
+    assert(spec.role == window.ROLE_WINDOW or spec.role == window.ROLE_OVERLAY,
+        'akacross.window: ' .. name .. ' role must be window or overlay')
+    if spec.role == window.ROLE_OVERLAY then
+        spec.flags = bit.bor(spec.flags, OVERLAY_FOCUS_FLAGS)
+    end
+
+    spec.layer = spec.layer or (spec.role == window.ROLE_OVERLAY
+        and window.LAYER_OVERLAY or window.LAYER_WINDOW)
+    --[[
+        A FUNCTION is allowed, and is asked every frame. fastmap's minimap is
+        why: it is scenery while it is the only thing up, but has to come over
+        the full map once that opens, or it is buried under a screen-sized
+        window and there is nothing left to see or grab. A fixed number cannot
+        say that - and a permanently high one would drag the whole script above
+        every other mod whenever the minimap alone is showing.
+    ]]
+    assert(type(spec.layer) == 'function' or
+        (type(spec.layer) == 'number' and spec.layer == spec.layer
+         and math.abs(spec.layer) < math.huge),
+        'akacross.window: ' .. name .. ' layer must be a finite number or a function')
 
     self.order[#self.order + 1] = name
+    local layer = spec.role == window.ROLE_OVERLAY and self.overlays or self.windows
+    layer[#layer + 1] = name
     self.entries[name] = spec
+    spec._added = #self.order
+    self:_rebuildDrawOrder()
     return self
+end
+
+--[[
+    Draw order within THIS script: by layer, then by registration, so two
+    windows on one layer keep the order they were added in and nothing moves
+    under the user unpredictably. Rebuilt on add rather than sorted per frame -
+    render() runs every frame and layers only change when a window is
+    registered.
+]]
+--- A window's layer right now. Resolves the function form; a throwing or
+--- non-numeric one falls back to its role default rather than corrupting the
+--- sort with a nil.
+function Registry:layerOf(e)
+    local l = e.layer
+    if type(l) == 'function' then
+        local ok, value = pcall(l)
+        l = (ok and type(value) == 'number' and value == value) and value or nil
+        if not l then
+            l = e.role == window.ROLE_OVERLAY and window.LAYER_OVERLAY or window.LAYER_WINDOW
+        end
+    end
+    return l
+end
+
+function Registry:_rebuildDrawOrder()
+    local out, dynamic = {}, false
+    for i, n in ipairs(self.order) do
+        out[i] = n
+        if type(self.entries[n].layer) == 'function' then dynamic = true end
+    end
+    local entries = self.entries
+    table.sort(out, function(a, b)
+        local ea, eb = entries[a], entries[b]
+        local la, lb = self:layerOf(ea), self:layerOf(eb)
+        if la ~= lb then return la < lb end
+        return ea._added < eb._added
+    end)
+    self.drawOrder = out
+    -- Only re-sorted per frame when something can actually move. Every other
+    -- registry keeps the order it was built with.
+    self._dynamicLayers = dynamic
+end
+
+--[[
+    attachLayers(client, prefix) -> self
+
+    Opt in to CROSS-SCRIPT layering. `client` is an akacross.overlay_client;
+    each window publishes its rect and layer as `prefix:name` and stands down
+    while a higher layer from ANOTHER script covers it. Without this the
+    registry behaves exactly as before - layers still order this script's own
+    windows, they just do not reach past it.
+
+    Yielding is the only lever there is: MoonLoader gives every script its own
+    renderer, so which one draws on top is load order and no script can change
+    it. See the header of akacross.overlay_windows.
+]]
+function Registry:attachLayers(client, prefix)
+    -- attachLayers('fastmap') is the ordinary call: the registry builds the
+    -- client itself. Passing one in is for the tests and for a mod that
+    -- already has a client for its text streams.
+    if type(client) == 'string' then
+        prefix, client = client, nil
+        local ok, mod = pcall(require, 'akacross.overlay_client')
+        -- A stripped install without lib/akacross keeps working, unlayered.
+        -- Same posture as everything else that reaches for the shared runtime.
+        if not ok or type(mod) ~= 'table' then return self end
+        local built, err = pcall(function() return mod.new(prefix, 0) end)
+        if not built then
+            self.log('akacross.window: layering unavailable: ' .. tostring(err))
+            return self
+        end
+        client = err
+    end
+    assert(client and client.declare and client.occluder,
+        'akacross.window: attachLayers needs an overlay_client')
+    self.layerClient, self.layerPrefix = client, prefix or 'windows'
+    return self
+end
+
+--- The screen box of a window, same math as clamp(). Last frame's measured
+--- size for an auto-sized one, which is the model the whole system uses.
+function Registry:_screenRect(e)
+    local size = dragRect(e)
+    return {x = e.pos.x - size.x * e.pivot.x, y = e.pos.y - size.y * e.pivot.y,
+            w = size.x, h = size.y}
+end
+
+--[[
+    COMPOSITING.
+
+    A script draws ALL its windows into one ImGui frame, so it hands the host
+    one frame and one layer: the highest any of its currently-visible windows
+    claims. fastmap is the case that shapes this - its minimap claims the
+    bottom and its full map the top, and which of them is open decides where
+    the whole script sits that frame.
+
+    `seq` breaks ties between scripts on the same layer: it is bumped whenever
+    one of this script's windows takes focus, so among equal layers the one you
+    last grabbed draws last. That is what brings another mod's menu forward.
+]]
+function Registry:_presentLayer()
+    local top, any = nil, false
+    for _, name in ipairs(self.drawOrder) do
+        if self:visible(name) then
+            any = true
+            local l = self:layerOf(self.entries[name])
+            if top == nil or l > top then top = l end
+        end
+    end
+    return top, any
+end
+
+--[[
+    Record that this script won a raise. `assigned` is the host's number when
+    there is a host, and that is the only one worth comparing: a counter kept
+    here counts this script's own raises, and two scripts each counting from
+    zero produce the same numbers, so the comparison quietly degrades into
+    script id. Without a host the number only orders this script's own
+    windows, where a local counter is exactly right.
+]]
+function Registry:_bumpFocus(assigned)
+    if assigned then self._seq = assigned; return end
+    Registry._focusSeq = (Registry._focusSeq or 0) + 1
+    self._seq = Registry._focusSeq
+end
+
+--[[
+    Hand each finished frame to the host. Wired once, lazily: the renderer does
+    not exist until the first present, and the host is imported on first use.
+
+    If the host is unreachable the deferral is never installed and mimgui draws
+    normally, so a missing or dead host degrades to the old load-order
+    behaviour instead of to a black screen.
+]]
+function Registry:_wireCompositor()
+    if self._composited or not self.layerClient then return end
+    local imguiM = self.imgui or imgui
+    if type(imguiM.DeferPresent) ~= 'function' then return end   -- older mimgui
+    local client = self.layerClient
+    if not client.connected or not client:connected() then return end
+    local ffiM = self.ffi or require('ffi')
+    local ok = imguiM.DeferPresent(function(drawData)
+        local layer, any = self:_presentLayer()
+        -- Nothing visible: nothing to hand over, and nothing to draw either.
+        if not any then return end
+        local ptr = tonumber(ffiM.cast('uintptr_t', drawData))
+        if not client:present(layer, ptr, imguiM._IMGUI_VERSION or '1.72') then
+            -- The host went away mid-frame. Draw it ourselves rather than
+            -- dropping the frame entirely.
+            imguiM.RenderForeign(drawData)
+        end
+    end)
+    self._composited = ok and true or false
+end
+
+--- Who is covering `name`, or nil. Always nil without attachLayers.
+function Registry:occludedBy(name)
+    local client = self.layerClient
+    if not client then return nil end
+    local ok, result = pcall(client.occluder, client, self.layerPrefix .. ':' .. name)
+    return ok and result or nil
 end
 
 function Registry:get(name) return self.entries[name] end
@@ -417,19 +656,20 @@ function Registry:visible(name)
 end
 
 --[[
-    Which window Escape acts on: the last one added that is visible and takes
-    the key. Last, not first, because render() draws in order, so the one drawn
-    last is the one on top.
+    Which window Escape acts on: the interactive window ImGui reported focused
+    on the last rendered frame. Registration order is intentionally irrelevant:
+    clicking or dragging an older sibling brings it forward and makes it the
+    only target.
 
     A window takes Escape when `escape` says so, and otherwise when it holds the
-    cursor. That default is the whole point: a window with the mouse is a menu
-    and a click-through overlay is not, and every window already had to declare
-    which it was for the cursor manager. `escape` overrides it - false to opt
-    out, true to opt in, or a function asked each time, for an overlay that only
-    becomes interactive some of the time.
+    cursor. `role = 'overlay'` never takes Escape. For a role window, `escape`
+    overrides the cursor default - false to opt out, true to opt in, or a
+    function asked each time (sensitivity uses this while temporarily releasing
+    its cursor for test-look).
 ]]
 function Registry:_takesEscape(name)
     local e = self.entries[name]
+    if e.role ~= window.ROLE_WINDOW then return false end
     local esc = e.escape
     if esc == nil then
         return (e.allowCursor and e.allowCursor[0]) and true or false
@@ -446,11 +686,19 @@ function Registry:_takesEscape(name)
 end
 
 function Registry:escapeTarget()
-    for i = #self.order, 1, -1 do
-        local name = self.order[i]
-        if self:visible(name) and self:_takesEscape(name) then return name end
-    end
+    local name = self.focused
+    if name and self:visible(name) and self:_takesEscape(name) then return name end
     return nil
+end
+
+-- Programmatic focus uses the same deferred path as opening and dragging, so
+-- it is safe to call outside an ImGui frame. The next render brings the window
+-- to the front through SetNextWindowFocus.
+function Registry:focus(name)
+    local e = self.entries[name]
+    if not e or e.role ~= window.ROLE_WINDOW then return false end
+    e._focusRequested = true
+    return true
 end
 
 --[[
@@ -557,12 +805,12 @@ end
 
 -- Drag + place one window. Mirrors autobind's setupWindowDraggingAndSize.
 function Registry:_placeWindow(name, e)
-    local dragging = e.dragging and e.dragging[0]
+    local dragging = self:_draggable(e)
     local border = (e.borderSize and e.borderSize[0]) or 0
     local titlebar = (e.titlebarHeight and e.titlebarHeight[0]) or -1
     local moved, posX, posY = imgui_funcs.handleWindowDragging(
         name, e.pos, dragRect(e), e.pivot, border,
-        self.mousePos, self.screenRes, dragging, titlebar)
+        self.mousePos, self.screenRes, dragging, titlebar, false)
     if moved then
         e.pos.x = posX
         e.pos.y = posY
@@ -574,6 +822,90 @@ function Registry:_placeWindow(name, e)
     if e.size.x > 0 or e.size.y > 0 then
         imgui.SetNextWindowSize(e.size, imgui.Cond.Always)
     end
+end
+
+--[[
+    Is this window draggable right now?
+
+    `dragging` is normally a cdata bool, but a FUNCTION is allowed and is asked
+    every frame, the same way `layer` is. That is how a window gates dragging
+    on something else being true - fastmap's minimap is only movable while its
+    settings menu is open, the edit-mode pattern autobind's HUD elements
+    already use, so it cannot be shoved around by a stray click during play.
+
+    A throwing gate reads as "not draggable": refusing to move something is the
+    safe answer, and moving it on an error is not.
+]]
+function Registry:_draggable(e)
+    local d = e.dragging
+    if d == nil then return false end
+    if type(d) == 'function' then
+        local ok, value = pcall(d)
+        return ok and value and true or false
+    end
+    return d[0] and true or false
+end
+
+--- Is the cursor on this overlay's own box, with nothing above it there?
+--- Only consulted for windows that asked with `dragOverWindows`.
+function Registry:_overlayGrabbable(name, e)
+    local mp = self.mousePos
+    if not mp then return false end
+    local function covers(rect)
+        return mp.x >= rect.x and mp.x < rect.x + rect.w
+           and mp.y >= rect.y and mp.y < rect.y + rect.h
+    end
+    if not covers(self:_screenRect(e)) then return false end
+    local mine = self:layerOf(e)
+    for _, other in ipairs(self.drawOrder) do
+        if other ~= name and self:visible(other) then
+            local oe = self.entries[other]
+            if self:layerOf(oe) > mine and covers(self:_screenRect(oe)) then
+                return false
+            end
+        end
+    end
+    -- Another mod's window on top of it, when the host is there to say so.
+    return self:occludedBy(name) == nil
+end
+
+-- Called inside Begin/End after widgets have claimed their clicks. Rectangle
+-- tests alone accept covered title bars; ImGui's hover test respects z-order,
+-- child windows, popups and active items. Never allow overlapped windows here.
+function Registry:_startDrag(name, e)
+    if not e.open[0] or not self:_draggable(e)
+        or not imgui.IsMouseClicked(0) then return end
+    local canStart
+    if e.role == window.ROLE_OVERLAY and e.dragOverWindows then
+        --[[
+            Grabbable on its own box even with a window under the cursor.
+
+            The default rule below asks ImGui "is ANY window hovered", which is
+            the right question for an overlay that must never steal a click -
+            but it also means an overlay can never be moved while a window is
+            open anywhere under the pointer. fastmap's minimap needs to be: the
+            full map is screen-sized, so the answer is always yes and the
+            minimap became unmovable the moment the map opened.
+
+            The registry knows what it is drawing, so it can ask the narrower
+            question instead: is the cursor on MY box, with nothing of mine
+            drawn above me there, and nothing from another mod on top either.
+            Widget and active-item clicks are still protected - the drag helper
+            refuses to start on IsAnyItemHovered/IsAnyItemActive.
+        ]]
+        canStart = self:_overlayGrabbable(name, e)
+    elseif e.role == window.ROLE_OVERLAY then
+        -- NoMouseInputs overlays are manually draggable only on bare space.
+        canStart = not imgui.IsWindowHovered(imgui.HoveredFlags.AnyWindow)
+    else
+        canStart = imgui.IsWindowHovered(imgui.HoveredFlags.RootAndChildWindows)
+    end
+    if not canStart then return end
+    local _, _, _, started = imgui_funcs.handleWindowDragging(
+        name, e.pos, dragRect(e), e.pivot, (e.borderSize and e.borderSize[0]) or 0,
+        self.mousePos, self.screenRes, true,
+        (e.titlebarHeight and e.titlebarHeight[0]) or -1, true)
+    if started and e.role == window.ROLE_WINDOW then imgui.SetWindowFocus() end
 end
 
 --[[
@@ -612,7 +944,7 @@ function Registry:clearErrors()
 end
 
 --[[
-    render() -> drawnCount
+    render() -> drawnCount, escapeClosed
 
     Call from inside a mimgui OnFrame. Every window that is open and whose
     conditions pass gets styled, placed, begun, drawn, ended and unwound.
@@ -622,73 +954,173 @@ end
     would corrupt every window drawn after this one.
 ]]
 function Registry:render()
-    window.escapeTick()
     local drawn = 0
-    for _, name in ipairs(self.order) do
-        local e = self.entries[name]
-        local isVisible = self:visible(name)
+    local focusedThisFrame, clickedThisFrame, requestedThisFrame
+    -- Any button, so a right-click on a menu raises it like a left-click does.
+    local pressed = imgui.IsMouseClicked(0) or imgui.IsMouseClicked(1)
+                 or imgui.IsMouseClicked(2)
+    -- Submitted in layer order, lowest first. This establishes the correct
+    -- initial display order; ImGui then preserves and updates the interactive
+    -- windows' z-order among themselves as they gain focus. With the default
+    -- layers this is exactly the old overlays-then-windows pass.
+    -- A dynamic layer can change the order between frames; a static registry
+    -- keeps the order it was built with and sorts nothing here.
+    if self._dynamicLayers then self:_rebuildDrawOrder() end
+    do
+        local names = self.drawOrder
+        for _, name in ipairs(names) do
+            local e = self.entries[name]
+            local isVisible = self:visible(name)
 
-        -- Edge detection before anything draws, so onOpen can size or reset
-        -- state that this very frame will read.
-        if isVisible ~= (e._wasVisible or false) then
-            e._wasVisible = isVisible
-            local hook = isVisible and e.onOpen or e.onClose
-            if hook then
-                local ok, err = pcall(hook, name)
-                if not ok then
-                    self.log(('akacross.window: %s %s hook error: %s')
-                        :format(name, isVisible and 'onOpen' or 'onClose', tostring(err)))
-                end
-            end
-        end
-
-        if isVisible then
-            local pusher = self.pusher
-            pusher.vars, pusher.colors, pusher.fonts = 0, 0, 0
-
-            if e.style then
-                local ok, err = pcall(e.style, pusher)
-                if not ok then
-                    self.log(('akacross.window: %s style error: %s'):format(name, tostring(err)))
-                end
-            end
-
-            self:_placeWindow(name, e)
-
-            local opened = imgui.Begin(name, e.open, e.flags)
-
-            -- Record what ImGui actually made this window, so an auto-resize
-            -- window has a drag box next frame. Valid between Begin and End
-            -- whether or not the window is collapsed.
-            local actual = imgui.GetWindowSize()
-            if not e.measured then
-                e.measured = imgui.ImVec2(actual.x, actual.y)
-            else
-                e.measured.x, e.measured.y = actual.x, actual.y
+            -- Cross-script layering, when attachLayers said to.
+            --
+            -- This PUBLISHES and does not hide. An earlier version stood a
+            -- window down while a higher layer covered it, which is the only
+            -- lever yielding offers and the wrong one: two menus from two mods
+            -- should both stay on screen and swap which is on top as you use
+            -- them, and yielding can only ever remove one of them. Real
+            -- mutual z-order needs the host to DRAW the windows; until it
+            -- does, load order decides what overlaps what and this is the map
+            -- the host will need.
+            --
+            -- What is published is INTENT - "this window wants this space" -
+            -- so a window keeps its claim for as long as it is open.
+            if self.layerClient then
+                pcall(self.layerClient.declare, self.layerClient,
+                      self.layerPrefix .. ':' .. name, self:layerOf(e),
+                      isVisible and self:_screenRect(e) or nil, isVisible)
             end
 
-            if opened then
-                if e.overlay and not e.overlay[0] and self.onTitleBar then
-                    local title = e.title and e.title() or name
-                    pcall(self.onTitleBar, name, title)
+            -- Edge detection before anything draws, so onOpen can size or
+            -- reset state that this very frame will read.
+            if isVisible ~= (e._wasVisible or false) then
+                e._wasVisible = isVisible
+                if isVisible and e.role == window.ROLE_WINDOW then
+                    -- A newly-opened menu is the user's current task. Focus
+                    -- also puts it above older menus while passive overlays
+                    -- stay below.
+                    e._focusRequested = true
                 end
-                if e.draw then
-                    local ok, err = pcall(e.draw)
+                local hook = isVisible and e.onOpen or e.onClose
+                if hook then
+                    local ok, err = pcall(hook, name)
                     if not ok then
-                        if self.onError then
-                            pcall(self.onError, name, err)
-                        else
-                            self:_reportDrawError(name, err)
-                        end
+                        self.log(('akacross.window: %s %s hook error: %s')
+                            :format(name, isVisible and 'onOpen' or 'onClose', tostring(err)))
                     end
                 end
-                drawn = drawn + 1
             end
-            imgui.End()
-            pusher:_unwind()
+
+            if isVisible then
+                local pusher = self.pusher
+                pusher.vars, pusher.colors, pusher.fonts = 0, 0, 0
+
+                if e.style then
+                    local ok, err = pcall(e.style, pusher)
+                    if not ok then
+                        self.log(('akacross.window: %s style error: %s'):format(name, tostring(err)))
+                    end
+                end
+
+                self:_placeWindow(name, e)
+
+                if e._focusRequested then
+                    imgui.SetNextWindowFocus()
+                    e._focusRequested = false
+                    -- Opened or focused by code, not by a click: there is no
+                    -- point for the host to arbitrate, it simply comes forward.
+                    if e.role == window.ROLE_WINDOW then requestedThisFrame = name end
+                end
+
+                local opened = imgui.Begin(name, e.open, e.flags)
+
+                -- Record what ImGui actually made this window, so an
+                -- auto-resize window has a drag box next frame. Valid between
+                -- Begin and End whether or not the window is collapsed.
+                local actual = imgui.GetWindowSize()
+                if not e.measured then
+                    e.measured = imgui.ImVec2(actual.x, actual.y)
+                else
+                    e.measured.x, e.measured.y = actual.x, actual.y
+                end
+
+                if opened then
+                    if e.overlay and not e.overlay[0] and self.onTitleBar then
+                        local title = e.title and e.title() or name
+                        pcall(self.onTitleBar, name, title)
+                    end
+                    if e.draw then
+                        local ok, err = pcall(e.draw)
+                        if not ok then
+                            if self.onError then
+                                pcall(self.onError, name, err)
+                            else
+                                self:_reportDrawError(name, err)
+                            end
+                        end
+                    end
+                    drawn = drawn + 1
+                end
+                self:_startDrag(name, e)
+                if e.role == window.ROLE_WINDOW
+                    and imgui.IsWindowFocused(imgui.FocusedFlags.RootAndChildWindows) then
+                    focusedThisFrame = name
+                end
+                if e.role == window.ROLE_WINDOW and pressed
+                    and imgui.IsWindowHovered(imgui.HoveredFlags.RootAndChildWindows) then
+                    clickedThisFrame = name
+                end
+                imgui.End()
+                pusher:_unwind()
+            else
+                imgui_funcs.resetCurrentWindowDragging(name)
+            end
         end
     end
-    return drawn
+    --[[
+        A click on one of this script's windows raises the script above others
+        on its layer - but ONLY if the host agrees this script really was the
+        one clicked. When two mods' menus overlap, both see the click on their
+        own window; without the host arbitrating, both would raise and the
+        tiebreak would be meaningless.
+
+        It is asked on every CLICK, not when ImGui focus changes. Focus is
+        per-context: clicking mod B's menu does not unfocus mod A's in A's
+        context unless the click also missed A's windows, and A's menu stays
+        focused in A for as long as you only click A. So "focus changed" fires
+        once, when the menu first opens, and then never again until you click
+        empty space and make EVERY context drop focus - which is exactly the
+        bug this replaces: two menus open, the first one pinned on top until
+        you click nothing.
+
+        Programmatic focus (opening, :focus()) has no point to arbitrate and
+        simply raises. Unattached, or with no host, focus is this script's
+        business alone and the old change-of-focus rule stands.
+    ]]
+    local client = self.layerClient
+    if client and client.focusAt and client.connected and client:connected() then
+        if requestedThisFrame and client.raise then
+            local assigned = client:raise(self.layerPrefix .. ':' .. requestedThisFrame)
+            if assigned then self:_bumpFocus(assigned) end
+        elseif clickedThisFrame then
+            local mp = self.mousePos
+            local assigned = client:focusAt(self.layerPrefix .. ':' .. clickedThisFrame,
+                                            mp and mp.x or 0, mp and mp.y or 0)
+            -- nil means another script's window was really on top at that
+            -- point; it raises instead of this one.
+            if assigned then self:_bumpFocus(assigned) end
+        end
+    elseif focusedThisFrame and focusedThisFrame ~= self.focused then
+        self:_bumpFocus()
+    end
+    self.focused = focusedThisFrame
+    self:_wireCompositor()
+    -- Resolve Escape only after this frame has replaced the cached focus. This
+    -- removes the one-frame click/drag race where the previously focused menu
+    -- could otherwise close. The window was already submitted this frame; its
+    -- open bool takes effect immediately for ownership and on the next draw.
+    local escapeClosed = window.escapeTick()
+    return drawn, escapeClosed
 end
 
 --[[

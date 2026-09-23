@@ -40,13 +40,14 @@
     settings window open cannot capture each other's keys.
 ]]
 
-local M = { _VERSION = '0.1.1' }  -- 0.1.1: KEY_ABBREV rekeyed onto what vkeys returns, plus the mouse buttons
+local M = { _VERSION = '0.3.1' }
 
-local imgui = require('mimgui')
+local imgui = require('akacross.mimgui')
 local scaleM = require('akacross.scale')
 local imgui_funcs = require('akacross.imgui_funcs')
 local style = require('akacross.style')
 local vk = require('vkeys')
+local hotkeys = require('akacross.hotkeys')
 
 --[[
     Abbreviations, so a chord reads as "ALT + M" rather than spilling the row.
@@ -119,43 +120,11 @@ M.bindLabel = bindLabel
 ]]
 
 --- Snapshot the chords as they ship. Call BEFORE the config set loads.
-function M.captureDefaults(binds)
-    local out = {}
-    for name, bind in pairs(binds) do
-        if type(bind) == 'table' and bind.Keys and bind.Types then
-            local keys, types = {}, {}
-            for i, v in ipairs(bind.Keys) do keys[i] = v end
-            for i, v in ipairs(bind.Types) do types[i] = v end
-            out[name] = {Keys = keys, Types = types}
-        end
-    end
-    return out
-end
-
---- Put every captured bind back to its shipped chord.
-function M.restoreDefaults(binds, defaults)
-    for name, def in pairs(defaults) do
-        local bind = binds[name]
-        if bind then
-            bind.Keys, bind.Types = {}, {}
-            for i, v in ipairs(def.Keys) do bind.Keys[i] = v end
-            for i, v in ipairs(def.Types) do bind.Types[i] = v end
-        end
-    end
-end
-
---- True when NOT ONE bind has a key. The signature of a config written by a
---- build whose clear hook wiped every bind and then saved the emptied table -
---- a state that reloads itself forever, because the empty file keeps restoring
---- the empty lists. One cleared bind is a user's choice; all of them is damage.
-function M.noneBound(binds)
-    for _, bind in pairs(binds) do
-        if type(bind) == 'table' and bind.Keys and #bind.Keys > 0 then
-            return false
-        end
-    end
-    return true
-end
+M.captureDefaults = hotkeys.captureDefaults
+M.restoreDefaults = hotkeys.restoreDefaults
+M.noneBound = hotkeys.noneBound
+M.clearSaved = hotkeys.clearSaved
+M.poller = hotkeys.poller
 
 -- Which bind is currently capturing, or nil.
 local capturing = nil
@@ -202,6 +171,13 @@ function M.captureKey(vkey)
     -- every key but the last is a hold; the last is the trigger
     if not MODIFIERS[vkey] then finishChord() end
     return true
+end
+
+-- Feed a Windows message into the active rebind. The caller decides whether
+-- chat/dialog focus permits capture and consumes the message when true.
+function M.captureMessage(msg, wparam)
+    if msg ~= 256 and msg ~= 260 then return false end -- WM_KEYDOWN / WM_SYSKEYDOWN
+    return capturing ~= nil and M.captureKey(wparam)
 end
 
 --[[
