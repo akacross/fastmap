@@ -71,7 +71,7 @@
 ]]
 
 local window = {}
-window._VERSION = '0.5.2'
+window._VERSION = '0.5.3'
 
 local imgui = require('akacross.mimgui')
 local bit = require('bit')
@@ -626,6 +626,18 @@ function Registry:_wireCompositor()
         end
     end)
     self._composited = ok and true or false
+    --[[
+        Keep clicks out of windows another mod's window covers. Every context
+        is fed the same mouse, so without this a click on the top menu also
+        presses whatever is under it in the menu below. The host paints the
+        windows and so knows which one is visible at a point; mimgui's gate
+        asks it before letting a button, the wheel or the position in. Only
+        installed alongside the compositor: without it, load order decides
+        what is visible and the host's answer would not match the screen.
+    ]]
+    if self._composited and type(imguiM.SetMouseFilter) == 'function' then
+        imguiM.SetMouseFilter(function(x, y) return client:coveredAt(x, y) end)
+    end
 end
 
 --- Who is covering `name`, or nil. Always nil without attachLayers.

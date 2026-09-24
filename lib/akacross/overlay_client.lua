@@ -1,5 +1,5 @@
 -- Only numbers, strings and JSON cross MoonLoader's separate Lua states.
-local M = {_VERSION = '0.1.1'}
+local M = {_VERSION = '0.1.2'}
 M.HOST = 'akacross.overlay_host'
 
 function M.new(name, priority, env)
@@ -127,6 +127,16 @@ function M.new(name, priority, env)
         end)
         if not ok or type(result) ~= 'number' or result <= 0 then return nil end
         return result
+    end
+
+    --- Is another script's window on top at client point (x, y)? False when
+    --- the host is unreachable: delivering input is the safe failure.
+    function client:coveredAt(x, y)
+        if not api or type(api.coveredAt) ~= 'function' then return false end
+        local ok, result = pcall(function()
+            return api.coveredAt(owner.id, owner.path, x, y)
+        end)
+        return ok and result == true
     end
 
     --- True once the host is reachable, without forcing a connect attempt.

@@ -1,9 +1,9 @@
 -- Loaded once by MoonLoader import(), not by require(). Each producer imports
 -- this same script, whose EXPORTS functions execute in the owning Lua state.
 script_name('akacross.overlay_host')
-script_version('0.2.3')
+script_version('0.2.4')
 script_properties('work-in-pause')
-local _VERSION = '0.2.3'
+local _VERSION = '0.2.4'
 local imgui = require('akacross.mimgui')
 local bit = require('bit')
 local ffi = require('ffi')
@@ -101,6 +101,11 @@ end
     to the script that actually won a click.
 ]]
 local frames, seqOf, nextSeq = {}, {}, 0
+-- The layer each script's frame was last painted at. `frames` is emptied by
+-- every paint, and hit-testing happens between paints, so it is kept apart.
+local paintedLayer = {}
+local function seqOfOwner(o) return seqOf[o] or 0 end
+local function layerOfOwner(o) return paintedLayer[o] end
 
 function EXPORTS.present(id, path, layer, ptr, imguiVersion)
     if stopped or not live(id, path) then return false end
@@ -109,6 +114,7 @@ function EXPORTS.present(id, path, layer, ptr, imguiVersion)
     if (imguiVersion or '1.72') ~= (imgui._IMGUI_VERSION or '1.72')
        or type(imgui.RenderForeign) ~= 'function' then return false end
     frames[id] = {path = path, layer = layer, ptr = ptr}
+    paintedLayer[id] = layer
     return true
 end
 
@@ -125,7 +131,7 @@ function EXPORTS.focusAt(id, path, stream, x, y)
     if stopped or not live(id, path) then return false end
     local ok, result = pcall(function()
         local owner, won = windows:pointOwner(currentFrame(), live, x, y,
-                                              function(o) return seqOf[o] or 0 end)
+                                              seqOfOwner, layerOfOwner)
         if owner ~= id or won ~= stream then return 0 end
         nextSeq = nextSeq + 1
         seqOf[id] = nextSeq
@@ -142,6 +148,26 @@ function EXPORTS.raise(id, path, stream)
     nextSeq = nextSeq + 1
     seqOf[id] = nextSeq
     return nextSeq
+end
+
+--[[
+    Is another script's window on top at this point?
+
+    What a producer's mimgui gate asks before letting a click, the wheel or
+    the mouse position into its context (akacross.mimgui.gate). Answered with
+    the same ranking the compositor paints with, so the script whose window
+    is visible at the point is the only one that reacts. An empty point, or
+    one where the asker is on top, is not covered.
+]]
+function EXPORTS.coveredAt(id, path, x, y)
+    if stopped or not live(id, path) then return false end
+    local ok, result = pcall(function()
+        local owner = windows:pointOwner(currentFrame(), live, x, y,
+                                         seqOfOwner, layerOfOwner)
+        return owner ~= nil and owner ~= id
+    end)
+    if not ok then log(result); return false end
+    return result
 end
 
 local function paintForeign()
@@ -297,6 +323,7 @@ function onScriptTerminate(scr, quitGame)
     windows:remove(scr.id)
     frames[scr.id] = nil
     seqOf[scr.id] = nil
+    paintedLayer[scr.id] = nil
     if scr == thisScript() then
         stopped = true
         -- D3D may already be gone on process exit. On an ordinary reload the

@@ -1,6 +1,6 @@
 script_name("fastmap")
 script_description("Full-screen world map, minimap and a path-node GPS router.")
-script_version("0.1.8")
+script_version("0.1.9")
 script_authors("akacross")
 script_url("https://akacross.net/")
 
@@ -1384,7 +1384,16 @@ local CARD = {
     onClick = function() FastMap.Enable[0] = not FastMap.Enable[0] end,
 }
 
-local SETTINGS_DESIGN = {w = 760, h = 580}
+--[[
+    Sized by the tallest tab, measured in moondev at 1.00x: Route Line, with
+    553 leaving ~20px between its last row and the footer line, the same room
+    the other menus in the family get.
+
+    Routing is taller only while GPS is disabled: its red "no NODES*.DAT"
+    banner and Retry row add ~57px, and it scrolls by a little in that state.
+    With the path data present it has ~40px to spare.
+]]
+local SETTINGS_DESIGN = {w = 760, h = 553}
 local FOOTER_H = 34   -- design px reserved below the tab bodies
 
 local KEYBIND_ROWS = {
