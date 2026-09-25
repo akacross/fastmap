@@ -215,9 +215,10 @@ between them.
 Those addresses are correct and the values are **stale**, permanently, whenever
 FastMap is on. Both are written in exactly one place, `CRadar::DrawMap`, which
 is reached only from `CHud::DrawRadar` - and that returns early while the radar
-is switched off. The entry runs `displayRadar(not FastMap.Enable[0])` every
-tick, so enabling FastMap stops the game radar, stops `DrawMap`, and freezes
-both statics at whatever they held at login.
+is not drawn. While the mini map stands in for it, FastMap stubs
+`CHud::DrawRadar` out (`fastmap.radar.hideGameRadar`; it used to call
+`displayRadar(false)`), so enabling it stops the game radar, stops `DrawMap`,
+and freezes both statics at whatever they held at login.
 
 The symptom this produced, worth recognising if it ever comes back: MiniMap
 icons stuck at the set that was in range at connect, a new area showing none of

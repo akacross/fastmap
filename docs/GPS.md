@@ -28,7 +28,7 @@ There is no `render_hud.lua` any more - see **The HUD is gone** below.
 
 `render_map.lua` is named that rather than the more obvious `render_radar.lua`
 because **the stock GTA radar is deliberately not a target**. Enabling FastMap
-calls `displayRadar(false)`, which stops `CHud::DrawRadar`, which stops
+stubs out `CHud::DrawRadar` (see RADAR_PARITY.md), which stops
 `CRadar::DrawMap` - and `DrawMap` is the only writer of `vec2DRadarOrigin` and
 `m_radarRange`. Any layer built on `CRadar::TransformRealWorldPointToRadarSpace`
 would be transforming against statics frozen at login for as long as it was
