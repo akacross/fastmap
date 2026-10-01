@@ -1,5 +1,5 @@
 -- Data-only, frame-buffered ordering for the central overlay renderer.
-local M = { _VERSION = '0.1.0' }
+local M = { _VERSION = '0.2.0' }
 local MOD = 4294967296
 local arity = {box = 6, boxBorder = 8, texture = 7, textureUV = 11, text = 5}
 local function finite(n)
@@ -34,7 +34,22 @@ function M.new()
                 end
             end
             assert(c.layer == nil or finite(c.layer))
-            copy[i] = {op = c.op, args = args, layer = c.layer or 0}
+            --[[
+                Text only, both optional (0.2.0). `align` makes args[3] the
+                ANCHOR and says where the text hangs from it (0 left, 0.5
+                centre, 1 right): the host measures the string with the
+                renderer that really draws it and aligns it there, because a
+                producer's native measurement is not what an ImGui composite
+                draws. `tag` asks the host to report that width back
+                (EXPORTS.widths), keyed by the tag.
+            ]]
+            local align, tag
+            if c.op == 'text' then
+                assert(c.align == nil or (finite(c.align) and c.align >= 0 and c.align <= 1))
+                assert(c.tag == nil or finite(c.tag))
+                align, tag = c.align, c.tag
+            end
+            copy[i] = {op = c.op, args = args, layer = c.layer or 0, align = align, tag = tag}
         end
         local key = owner .. ':' .. name
         local s = self.streams[key]
@@ -65,6 +80,7 @@ function M.new()
                 if packet then
                     for i, c in ipairs(packet.commands) do
                         result[#result + 1] = {op = c.op, args = c.args,
+                            align = c.align, tag = c.tag,
                             backend = packet.backend, name = s.name, path = s.path,
                             owner = s.owner, index = i,
                             priority = (self.priorities[s.name] or packet.priority) + c.layer}

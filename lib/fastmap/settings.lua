@@ -12,14 +12,16 @@
     autobind; the entry owns them.
 ]]
 
-local M = { _VERSION = '0.2.1' }
+local M = { _VERSION = '0.3.0' }
 
+local ffi = require('ffi')
 local imgui = require('akacross.mimgui')
 local scaleM = require('akacross.scale')
 local imgui_funcs = require('akacross.imgui_funcs')
 local style = require('akacross.style')
 local ifaceM = require('akacross.interface')  -- the Interface tab, shared with driving
 local uiM = require('akacross.ui')
+local fontsM = require('akacross.fonts')
 
 local new = imgui.new
 
@@ -110,6 +112,39 @@ local function markerSizes(id, sizes)
 end
 
 --[[
+    The mini map's zoom presets, which replace its old "Start zoom".
+
+    Its scale is the radar's now: the radius is the radar range, 180 on foot and
+    out to 350 with speed or altitude, and each preset multiplies that - 1.0 is
+    the game's own radar. The zoom key (Keybinds tab) and /fastmap zoom step
+    through the three in order. Values apply live; Save, or quitting, keeps
+    them, the same as every other slider here.
+]]
+local ZOOM_PRESET_MIN, ZOOM_PRESET_MAX = 0.25, 4.0
+
+local function miniMapZoomPresets()
+    local presets, active = FastMap.MiniMapZoomPresets, FastMap.MiniMapZoomPreset
+    if not (presets and active) then return end
+    for i = 0, 2 do
+        local isActive = active[0] == i
+        style.labelled(("%sZoom %d"):format(isActive and "> " or "", i + 1))
+        -- presets + i is a float* into the array: the slider edits the config
+        -- cell in place, so there is nothing to copy back.
+        imgui.SliderFloat(("##MiniMapZoomPreset%d"):format(i), presets + i,
+            ZOOM_PRESET_MIN, ZOOM_PRESET_MAX, "%.2fx range")
+        style.endLabelled()
+        imgui_funcs.CustomTooltip(i == 1
+            and "Multiplier on the radar range. 1.00x is the game's own radar.\nHigher shows more of the map, lower zooms in."
+            or "Multiplier on the radar range. Higher shows more of the map, lower zooms in.")
+        if not isActive then
+            imgui.SameLine()
+            if imgui.SmallButton(("Use##MiniMapZoomUse%d"):format(i)) then active[0] = i end
+        end
+    end
+    imgui.TextDisabled("The zoom key steps through these; the mini map eases between them.")
+end
+
+--[[
     One tab per map.
 
     These were one "Fast Map" tab holding both sections, which was fine while
@@ -138,7 +173,10 @@ local function renderFullMapSettings()
     imgui_funcs.CustomTooltip("Overall marker size on the full map. The mini map has its own, in its own tab.")
 
     style.labelled("Start zoom")
-    if imgui.SliderFloat("##FastMapZoom", FastMap.Zoom, 0.55, 3.0, "%.2fx") then
+    -- up to the wheel's own limit, read rather than repeated so the two cannot drift
+    local fullMap = customMapData and customMapData.FastMap
+    local maxZoom = fullMap and fullMap.maxZoom[0] or 4.0
+    if imgui.SliderFloat("##FastMapZoom", FastMap.Zoom, 0.55, maxZoom, "%.2fx") then
         applyZoom("FastMap", FastMap.Zoom[0])
     end
     style.endLabelled()
@@ -146,14 +184,15 @@ local function renderFullMapSettings()
 
     style.labelled("Edge gap")
     if imgui.SliderFloat("##FastMapEdgePadding", FastMap.EdgePadding, 0, 200, "%.0f px") then
-        menu.FastMap.size.x = screenRes.x - FastMap.EdgePadding[0] * 2
-        menu.FastMap.size.y = screenRes.y - FastMap.EdgePadding[0] * 2
+        onSizeChanged()   -- the sizer keeps the map centred; see fastmap.lua
     end
     style.endLabelled()
-    imgui_funcs.CustomTooltip("Gap between the full map and the screen edges.")
+    imgui_funcs.CustomTooltip("Gap between the full map and the screen edges. Never less than half the border,\nso the frame stays on screen. The map is always centred.")
 
     style.labelled("Border thickness")
-    imgui.SliderFloat("##FastMapBorderSize", FastMap.BorderSize, 0.0, 30.0, "%.0f px")
+    if imgui.SliderFloat("##FastMapBorderSize", FastMap.BorderSize, 0.0, 30.0, "%.0f px") then
+        onSizeChanged()   -- the edge gap is never less than half the frame
+    end
     style.endLabelled()
     imgui_funcs.CustomTooltip("Thickness of the window frame only. It no longer changes icon size.")
 
@@ -190,11 +229,7 @@ local function renderMiniMapSettings()
     style.endLabelled()
     imgui_funcs.CustomTooltip("Overall marker size on the mini map. The full map has its own, in its own tab.")
 
-    style.labelled("Start zoom")
-    if imgui.SliderFloat("##MiniMapZoom", FastMap.MiniMapZoom, 0.55, 3.0, "%.2fx") then
-        applyZoom("MiniMap", FastMap.MiniMapZoom[0])
-    end
-    style.endLabelled()
+    miniMapZoomPresets()
 
     style.labelled("Size")
     if imgui.SliderFloat2("##MiniMapSize", FastMap.MiniMapSize, 100, 1000, "%.0f") then
@@ -228,6 +263,162 @@ local function renderMiniMapSettings()
     uiM.editColor('##MiniMap Border Color Editor', minimapBorderClr, FastMap.MiniMapBorderColor, "Border colour", true)
 
     markerSizes("MiniMap", FastMap.MiniMapIconSizes)
+end
+
+--[[
+    The Compass and Style tabs (0.3.0): how the maps look.
+
+    Two tabs of their own rather than more rows in each map's tab, which are
+    sized not to scroll. One switch at the top of both picks the map they edit
+    - every value exists twice, once per map, like every other setting the two
+    maps share - and it is the same switch in both tabs, so moving between them
+    keeps the map you were on. Values live in the entry's Style table and are
+    saved with the rest (style.json).
+]]
+local styleMap = new.int(0)   -- 0 the full map, 1 the mini map
+local styleClrBufs = {}       -- colour-editor scratch, one per swatch
+
+local function clrBuf(key)
+    local buf = styleClrBufs[key]
+    if not buf then
+        buf = new.float[4](0, 0, 0, 0)
+        styleClrBufs[key] = buf
+    end
+    return buf
+end
+
+-- Set by the entry: a fresh map style, the defaults the Reset buttons copy.
+local newMapStyle = nil
+function M.setStyleDefaults(fn) newMapStyle = fn end
+
+-- Every value of `src` copied into `dst` IN PLACE: the config and the renderer
+-- hold these cdata, so swapping in new ones would cut both of them loose.
+local function copyInto(dst, src)
+    for k, v in pairs(src) do
+        local d = dst[k]
+        if type(v) == 'table' and type(d) == 'table' then
+            copyInto(d, v)
+        elseif type(v) == 'cdata' and d ~= nil then
+            ffi.copy(d, v, ffi.sizeof(v))
+        end
+    end
+end
+
+local function styleSwitch()
+    imgui.RadioButtonIntPtr("Full Map##StyleMapFull", styleMap, 0)
+    imgui.SameLine()
+    imgui.RadioButtonIntPtr("Mini Map##StyleMapMini", styleMap, 1)
+    imgui_funcs.CustomTooltip("Which map this tab edits. Each has its own look.")
+    local name = styleMap[0] == 0 and 'FastMap' or 'MiniMap'
+    return name, Style[name]
+end
+
+local function slider(label, id, cdata, lo, hi, fmt, tip)
+    style.labelled(label)
+    local changed = imgui.SliderFloat(id, cdata, lo, hi, fmt)
+    style.endLabelled()
+    if tip then imgui_funcs.CustomTooltip(tip) end
+    return changed
+end
+
+local function renderCompassSettings()
+    local name, look = styleSwitch()
+    local c = look.Compass
+
+    style.section("Compass")
+    style.toggle('Show', 'CompassShow' .. name, c.Show, 1)
+    imgui_funcs.CustomTooltip("The N, E, S and W markers pinned to the edge of this map.")
+    style.toggle('North Only', 'CompassNorth' .. name, c.NorthOnly, 2)
+    imgui_funcs.CustomTooltip("Just the N, the way the game's own radar draws it.")
+
+    local sizes = name == 'FastMap' and FastMap.IconSizes or FastMap.MiniMapIconSizes
+    if sizes and sizes.Compass then
+        if slider("Size", "##CompassSize" .. name, sizes.Compass, 0.5, 10.0, "%.2f",
+                "The same setting as Compass under this map's Marker sizes.") then
+            onSizeChanged()   -- marker sizes are DERIVED; nothing else recomputes them
+        end
+    end
+    slider("Letter size", "##CompassLetters" .. name, c.LetterScale, 0.5, 2.5, "%.2fx",
+        "The letters against their usual size. The box grows to hold them.")
+    slider("Border width", "##CompassBorder" .. name, c.BorderWidth, 0.0, 6.0, "%.1f px", "0 draws no border.")
+    slider("Rounding", "##CompassRound" .. name, c.Rounding, 0.0, 0.5, "%.2f",
+        "Corner radius as a share of the box: 0 is square, 0.50 round.")
+    slider("From the edge", "##CompassInset" .. name, c.Inset, 0.0, 80.0, "%.0f px",
+        "How far in from the edge of the map the markers sit.")
+    slider("Opacity", "##CompassOpacity" .. name, c.Opacity, 0.0, 1.0, "%.2f",
+        "The whole marker: box, border and letters. The colours below keep their own alpha on top.")
+
+    uiM.editColor('##CompassBox' .. name, clrBuf('box'), c.Box, "Box", true)
+    imgui.SameLine()
+    uiM.editColor('##CompassLine' .. name, clrBuf('line'), c.Border, "Border", true)
+    imgui.SameLine()
+    uiM.editColor('##CompassLetter' .. name, clrBuf('letter'), c.Letter, "Letters", true)
+
+    --[[
+        One face for both maps: it is baked into the font atlas, and a second
+        face for the second map would be a second bake for one letter. Only a
+        family the font list vouches for is baked (see compassFontPath in the
+        entry), so a name typed past the list says so here rather than
+        silently drawing the default.
+    ]]
+    style.labelled("Font")
+    local picked = uiM.fontCombo('##CompassFont',
+        Style.CompassFont ~= '' and Style.CompassFont or 'Default')
+    style.endLabelled()
+    imgui_funcs.CustomTooltip("The letters' typeface, on both maps.")
+    if picked and picked ~= Style.CompassFont and picked ~= 'Default' then
+        Style.CompassFont = picked
+        onScaleChanged()   -- baked into the atlas: re-bake on the render thread
+    end
+    if Style.CompassFont ~= '' then
+        imgui.SameLine()
+        if imgui.SmallButton("Default##CompassFontDefault") then
+            Style.CompassFont = ''
+            onScaleChanged()
+        end
+        if not fontsM.isListedFamily(Style.CompassFont) then
+            imgui.TextDisabled("That font is not installed - the default face is drawn instead.")
+        end
+    end
+
+    imgui.Spacing()
+    if newMapStyle and imgui.Button(("Reset %s compass##CompassReset"):format(
+            name == 'FastMap' and "full map" or "mini map")) then
+        copyInto(c, newMapStyle().Compass)
+    end
+end
+
+local function renderStyleSettings()
+    local name, look = styleSwitch()
+    local m = look.Markers
+
+    style.section("Markers")
+    slider("Outline width", "##MarkerOutline" .. name, m.OutlineWidth, 0.0, 3.0, "%.2fx",
+        "Checkpoints, vehicles, players and your arrow, against each one's usual outline. 0 draws none.")
+    uiM.editColor('##MarkerOutlineClr' .. name, clrBuf('outline'), m.Outline, "Outline", true)
+    imgui.SameLine()
+    uiM.editColor('##MarkerYouClr' .. name, clrBuf('you'), m.You, "You", true)
+    imgui.SameLine()
+    uiM.editColor('##MarkerVehicleClr' .. name, clrBuf('vehicle'), m.Vehicle, "Vehicles", true)
+    imgui_funcs.CustomTooltip("Empty vehicles. Players keep the colour the server gives them.")
+
+    style.section("Gang Zones")
+    slider("Opacity", "##ZoneOpacity" .. name, look.GangZoneOpacity, 0.0, 1.0, "%.2f",
+        "Times the opacity the server gave each zone. Lower lets the map show through; 0 hides them.")
+
+    style.section("Map Image")
+    slider("Brightness", "##MapBright" .. name, look.MapBrightness, 0.2, 1.0, "%.2f",
+        "Darken the map picture so markers and turfs stand out. Nothing drawn on it is dimmed.")
+    slider("Opacity", "##MapOpacity" .. name, look.MapOpacity, 0.1, 1.0, "%.2f",
+        "See through the map picture to the game behind it. Nothing drawn on it fades.")
+
+    imgui.Spacing()
+    if newMapStyle and imgui.Button(("Reset %s style##StyleReset"):format(
+            name == 'FastMap' and "full map" or "mini map")) then
+        local d = newMapStyle()
+        d.Compass = nil   -- its own tab, its own reset
+        copyInto(look, d)
+    end
 end
 
 --[[
@@ -487,6 +678,8 @@ end
 
 M.renderFullMapSettings = renderFullMapSettings
 M.renderMiniMapSettings = renderMiniMapSettings
+M.renderCompassSettings = renderCompassSettings
+M.renderStyleSettings = renderStyleSettings
 M.renderGpsSettings = renderGpsSettings
 M.renderGpsTracking = renderGpsTracking
 M.renderGpsRouteLine = renderGpsRouteLine

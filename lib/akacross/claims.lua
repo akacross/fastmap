@@ -22,12 +22,11 @@
     live set rather than tracking edges - applied to durable resources instead
     of per-frame ones.
 
-    LIVENESS IS FREE AND EXACT
+    LIVENESS IS DIRECT, WITH A CALLER-CHOSEN BOUND
     --------------------------
-    script.find(name) is synchronous and always current, so a crashed or
-    unloaded script's registry entry is ignored the moment it stops existing.
-    There is no lease, no heartbeat and no timeout to tune - the failure mode
-    those exist to handle cannot occur here.
+    script.find(name) is synchronous. A crashed or unloaded script's registry
+    entry is ignored after the next claims.refresh(); callers choose that bound
+    (normally two seconds) rather than paying for a disk read on every query.
 
     RESOLUTION
     ----------
@@ -56,16 +55,75 @@
 
     DEGRADATION
     -----------
-    If the registry cannot be read or written - read-only disk, missing JSON
-    codec, no MoonLoader natives - every claim resolves to owned. A mod that
-    cannot coordinate must still work alone, and the alternative (defaulting to
-    NOT owned) would silently disable a mod that is the only one running.
+    If the registry or liveness probe is unavailable - unreadable disk, corrupt
+    JSON, missing codec, no MoonLoader natives - every local claim resolves to
+    owned. A mod that cannot coordinate must still work alone, and the
+    alternative (defaulting to NOT owned) would silently disable it.
 ]]
 
 local claims = {}
-claims._VERSION = '0.1.0'
+claims._VERSION = '0.2.0'
+-- The default for this library's `log` option: the script's logger
+-- (akacross.log, level read from each line's words), or print without it.
+local DEFAULT_LOG do
+    local ok, logM = pcall(require, 'akacross.log')
+    DEFAULT_LOG = (ok and type(logM) == 'table' and logM.scope) and logM.scope('claims').line or print
+end
 
 local DEFAULT_PRIORITY = 0
+
+local function runtimeGlobal(name)
+    local ok, value = pcall(function() return _G[name] end)
+    if ok then return value end
+end
+
+local function defaultRegistryPath()
+    local getWorkingDirectory = runtimeGlobal('getWorkingDirectory')
+    if type(getWorkingDirectory) ~= 'function' then return nil end
+    local ok, workingDirectory = pcall(getWorkingDirectory)
+    if not ok or type(workingDirectory) ~= 'string' or workingDirectory == '' then return nil end
+
+    local separator = type(package.config) == 'string' and package.config:sub(1, 1)
+    if separator ~= '/' and separator ~= '\\' then
+        separator = workingDirectory:find('/', 1, true) and '/' or '\\'
+    end
+    local root = workingDirectory:gsub('[/\\]+$', '')
+    local configDir = root .. separator .. 'config'
+    local registryDir = configDir .. separator .. 'akacross'
+
+    local function ensureDirectory(path)
+        local exists = runtimeGlobal('doesDirectoryExist')
+        if type(exists) == 'function' then
+            local checked, present = pcall(exists, path)
+            if checked and present then return end
+        end
+
+        local create = runtimeGlobal('createDirectory')
+        if type(create) == 'function' then pcall(create, path) end
+
+        local lfsOk, lfs = pcall(require, 'lfs')
+        if lfsOk and type(lfs.mkdir) == 'function' then
+            pcall(lfs.mkdir, path:gsub('\\', '/'))
+        end
+    end
+
+    ensureDirectory(configDir)
+    ensureDirectory(registryDir)
+    return registryDir .. separator .. 'claims.json'
+end
+
+local function openRegistryFile(path, mode)
+    if type(path) ~= 'string' then return nil end
+    local separator = type(package.config) == 'string' and package.config:sub(1, 1)
+    local normalized = separator == '/' and path:gsub('\\', '/') or path
+    local file, err = io.open(normalized, mode)
+    if file then return file end
+    if separator ~= '/' then
+        local alternate = path:gsub('/', '\\')
+        if alternate ~= path then return io.open(alternate, mode) end
+    end
+    return nil, err
+end
 
 local state = {
     script = nil,        -- our script name
@@ -76,16 +134,26 @@ local state = {
     encode = nil,
     decode = nil,
     find = nil,          -- script.find, injectable for testing
-    log = print,
+    log = DEFAULT_LOG,
     registry = nil,      -- cached parse of the file
     ownerCache = {},     -- claim -> resolved owner name (or false)
     degraded = false,    -- true when the registry is unusable
 }
 
+local publish
+local currentEntry
+local entryMatches
+
 local function toSet(list)
     local set = {}
     for _, v in ipairs(list or {}) do set[v] = true end
     return set
+end
+
+local function degrade(reason)
+    if state.degraded then return end
+    state.degraded = true
+    state.log('akacross.claims: ' .. reason .. '; running unarbitrated (every claim owned)')
 end
 
 --[[
@@ -98,55 +166,94 @@ end
     cfg.encodeJson / cfg.decodeJson   default to the MoonLoader globals
     cfg.find        defaults to script.find
     cfg.log         defaults to print
+
+    Repeated setup calls for the same script merge their options and preserve
+    claims. This lets independent helpers in one MoonLoader script share the
+    registry without resetting each other's priority or claim set.
 ]]
 function claims.setup(cfg)
     cfg = cfg or {}
 
-    state.script = cfg.script
-    if not state.script then
-        local ok, s = pcall(thisScript)
-        state.script = (ok and s and s.name) or nil
-    end
-
-    state.priority = cfg.priority or DEFAULT_PRIORITY
-    state.supersedes = toSet(cfg.supersedes)
-    state.mine = {}
-    state.log = cfg.log or print
-    state.encode = cfg.encodeJson or rawget(_G, 'encodeJson')
-    state.decode = cfg.decodeJson or rawget(_G, 'decodeJson')
-    state.find = cfg.find or (rawget(_G, 'script') and rawget(_G, 'script').find)
-
-    if cfg.file then
-        state.file = cfg.file
-    else
-        local ok, wd = pcall(getWorkingDirectory)
-        state.file = ok and (wd .. '\\config\\akacross\\claims.json') or nil
-        if ok and doesDirectoryExist and not doesDirectoryExist(wd .. '\\config\\akacross\\') then
-            pcall(createDirectory, wd .. '\\config\\akacross\\')
+    local scriptName = cfg.script or state.script
+    if not scriptName then
+        local thisScript = runtimeGlobal('thisScript')
+        if type(thisScript) == 'function' then
+            local ok, current = pcall(thisScript)
+            scriptName = ok and current and current.name or nil
         end
     end
+    local sameScript = scriptName ~= nil and scriptName == state.script
+    if not sameScript then
+        state.mine = {}
+        state.priority = DEFAULT_PRIORITY
+        state.supersedes = {}
+    end
+    state.script = scriptName
 
-    state.degraded = not (state.file and state.encode and state.decode)
+    if cfg.priority ~= nil then
+        state.priority = tonumber(cfg.priority) or DEFAULT_PRIORITY
+    end
+    if cfg.supersedes ~= nil then state.supersedes = toSet(cfg.supersedes) end
+    state.log = cfg.log or (sameScript and state.log) or DEFAULT_LOG
+
+    local runtimeScript = runtimeGlobal('script')
+    if cfg.encodeJson ~= nil then
+        state.encode = cfg.encodeJson
+    else
+        state.encode = runtimeGlobal('encodeJson') or (sameScript and state.encode)
+    end
+    if cfg.decodeJson ~= nil then
+        state.decode = cfg.decodeJson
+    else
+        state.decode = runtimeGlobal('decodeJson') or (sameScript and state.decode)
+    end
+    if cfg.find ~= nil then
+        state.find = cfg.find
+    else
+        local ok, find = pcall(function() return runtimeScript and runtimeScript.find end)
+        state.find = (ok and find) or (sameScript and state.find)
+    end
+
+    if cfg.file ~= nil then
+        state.file = cfg.file
+    elseif not sameScript or not state.file then
+        state.file = defaultRegistryPath()
+    end
+
+    state.degraded = not (state.file and type(state.encode) == 'function'
+        and type(state.decode) == 'function' and type(state.find) == 'function')
     if state.degraded then
-        state.log('akacross.claims: registry unavailable, running unarbitrated (every claim owned)')
+        state.log('akacross.claims: registry or liveness probe unavailable, running unarbitrated (every claim owned)')
     end
 
     claims.refresh()
     return claims
 end
 
-local function readRegistry()
-    if state.registry then return state.registry end
-    if state.degraded then state.registry = {}; return state.registry end
-
-    local file = io.open(state.file, 'r')
-    if not file then state.registry = {}; return state.registry end
+local function readRegistryFromDisk()
+    if state.degraded then return {} end
+    local file, openError = openRegistryFile(state.file, 'r')
+    if not file then
+        local message = tostring(openError or ''):lower()
+        local missing = message:find('no such file', 1, true)
+            or message:find('cannot find the file', 1, true)
+            or message:find('cannot find the path', 1, true)
+        if not missing then degrade('registry cannot be read: ' .. tostring(openError)) end
+        return {}
+    end
     local content = file:read('*a')
     file:close()
-    if not content or content:find('^%s*$') then state.registry = {}; return state.registry end
+    if not content or content:find('^%s*$') then return {} end
 
     local ok, data = pcall(state.decode, content)
-    state.registry = (ok and type(data) == 'table') and data or {}
+    if ok and type(data) == 'table' then return data end
+    degrade('registry could not be decoded: ' .. tostring(data))
+    return {}
+end
+
+local function readRegistry()
+    if state.registry then return state.registry end
+    state.registry = readRegistryFromDisk()
     return state.registry
 end
 
@@ -156,38 +263,73 @@ end
     a concurrent write can do is drop an entry that its owner republishes on
     its next publish() - claims are declared at load, not in a hot loop.
 ]]
-local function publish()
-    if state.degraded or not state.script then return end
+publish = function()
+    if state.degraded or not state.script then return false end
 
-    local reg = readRegistry()
-    local list = {}
-    for name in pairs(state.mine) do list[#list + 1] = name end
-    table.sort(list)
-
-    local sup = {}
-    for name in pairs(state.supersedes) do sup[#sup + 1] = name end
-    table.sort(sup)
-
-    reg[state.script] = {priority = state.priority, supersedes = sup, claims = list}
+    -- Every mutation merges against disk, not a per-script cached snapshot:
+    -- shutdown/release must not erase a participant that published later.
+    local reg = readRegistryFromDisk()
+    if state.degraded then return false end
+    reg[state.script] = currentEntry()
 
     local ok, encoded = pcall(state.encode, reg)
     if not ok then
         state.log('akacross.claims: could not encode registry: ' .. tostring(encoded))
         return
     end
-    local file = io.open(state.file, 'w')
+    local file = openRegistryFile(state.file, 'w')
     if not file then
-        state.log('akacross.claims: could not write ' .. tostring(state.file))
-        return
+        degrade('registry cannot be written: ' .. tostring(state.file))
+        return false
     end
-    file:write(encoded)
-    file:close()
+    local writeOk, writeResult, writeErr = pcall(function() return file:write(encoded) end)
+    local closeOk, closeResult, closeErr = pcall(function() return file:close() end)
+    if not writeOk or not writeResult or not closeOk or not closeResult then
+        degrade('registry write failed: '
+            .. tostring(writeErr or closeErr or writeResult or closeResult))
+        return false
+    end
+    state.registry = reg
+    return true
 end
 
--- refresh() -> claims. Drop every cache. Wire to onScriptLoad/onScriptTerminate.
+local function sortedSet(set)
+    local list = {}
+    for name in pairs(set) do list[#list + 1] = name end
+    table.sort(list)
+    return list
+end
+
+currentEntry = function()
+    return {
+        priority = state.priority,
+        supersedes = sortedSet(state.supersedes),
+        claims = sortedSet(state.mine),
+    }
+end
+
+entryMatches = function(entry, expected)
+    if type(entry) ~= 'table' or tonumber(entry.priority) ~= expected.priority then
+        return false
+    end
+    for _, key in ipairs({'supersedes', 'claims'}) do
+        local actual, wanted = entry[key], expected[key]
+        if type(actual) ~= 'table' or #actual ~= #wanted then return false end
+        for i = 1, #wanted do
+            if actual[i] ~= wanted[i] then return false end
+        end
+    end
+    return true
+end
+
+--- refresh() -> claims. Re-read the registry and restore our row if it drifted.
 function claims.refresh()
     state.registry = nil
     state.ownerCache = {}
+    if state.degraded or not state.script then return claims end
+
+    local reg = readRegistry()
+    if not entryMatches(reg[state.script], currentEntry()) then publish() end
     return claims
 end
 
@@ -214,14 +356,12 @@ function claims.claim(name, ...)
         for _, n in ipairs({...}) do state.mine[n] = true end
     end
     claims.refresh()
-    publish()
     return claims
 end
 
 function claims.release(name)
     state.mine[name] = nil
     claims.refresh()
-    publish()
     return claims
 end
 
@@ -306,15 +446,28 @@ end
 -- Remove our entry entirely. Wire to onExitScript / onScriptTerminate.
 function claims.shutdown()
     if state.degraded or not state.script then return end
-    local reg = readRegistry()
+    local reg = readRegistryFromDisk()
+    if state.degraded then return end
     reg[state.script] = nil
     local ok, encoded = pcall(state.encode, reg)
-    if not ok then return end
-    local file = io.open(state.file, 'w')
-    if not file then return end
-    file:write(encoded)
-    file:close()
-    claims.refresh()
+    if not ok then
+        degrade('registry could not be encoded during shutdown: ' .. tostring(encoded))
+        return
+    end
+    local file = openRegistryFile(state.file, 'w')
+    if not file then
+        degrade('registry cannot be written during shutdown: ' .. tostring(state.file))
+        return
+    end
+    local writeOk, writeResult, writeErr = pcall(function() return file:write(encoded) end)
+    local closeOk, closeResult, closeErr = pcall(function() return file:close() end)
+    if not writeOk or not writeResult or not closeOk or not closeResult then
+        degrade('registry shutdown write failed: '
+            .. tostring(writeErr or closeErr or writeResult or closeResult))
+        return
+    end
+    state.registry = reg
+    state.ownerCache = {}
 end
 
 -- Introspection, for a diagnostic command.

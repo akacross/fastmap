@@ -1,6 +1,6 @@
 script_name("fastmap")
 script_description("Full-screen world map, minimap and a path-node GPS router.")
-script_version("0.1.9")
+script_version("0.2.2")
 script_authors("akacross")
 script_url("https://akacross.net/")
 
@@ -55,6 +55,7 @@ local DEPENDENCIES = {
     {name = 'akacross.window',    var = 'windowM'},
     {name = 'akacross.cursor',    var = 'cursorM'},
     {name = 'akacross.notifications', var = 'notification'},
+    {name = 'akacross.log', var = 'logM'},
     {name = 'akacross.keybinds',  var = 'keybindsM'},   -- the rebind editor, shared with driving
     {name = 'akacross.imgui_funcs', var = 'imgui_funcs'},
     {name = 'akacross.font_atlas',  var = 'fontAtlasM'},
@@ -92,6 +93,8 @@ local DEPENDENCIES = {
     a changed atlas is fetched.
 
     The HD map is `lazy`: 11 MB that only matters once someone turns HD on.
+    So are the detail packs (fastmap.tiles): each is fetched the first time the
+    map is zoomed in far enough to want it, and the HD ones only with HD on.
 ]]
 local ASSETS = {
     {
@@ -119,20 +122,35 @@ local ASSETS = {
             url = 'https://gitlab.com/akacross/assets/-/raw/main/sa_map_hd.png',
         },
     },
+    {
+        path = 'fastmap/sa_map_tiles_512.pak',
+        url = 'https://gitlab.com/akacross/assets/-/raw/main/sa_map_tiles_512.pak',
+        lazy = true,
+    },
+    {
+        path = 'fastmap/sa_map_hd_tiles_512.pak',
+        url = 'https://gitlab.com/akacross/assets/-/raw/main/sa_map_hd_tiles_512.pak',
+        lazy = true,
+    },
+    {
+        path = 'fastmap/sa_map_hd_tiles_1024.pak',
+        url = 'https://gitlab.com/akacross/assets/-/raw/main/sa_map_hd_tiles_1024.pak',
+        lazy = true,
+    },
 }
 
 local LIB_URL = 'https://gitlab.com/akacross/fastmap/-/raw/main/lib/'
 local OWN_FILES = {
     'akacross/claims.lua', 'akacross/colors.lua', 'akacross/config.lua', 'akacross/carbJsonConfig.lua',
     'akacross/cursor.lua', 'akacross/deps.lua', 'akacross/gangzones.lua', 'akacross/hash.lua', 'akacross/functions.lua',
-    'akacross/notifications.lua',
-    'akacross/font_atlas.lua', 'akacross/hotkeys.lua', 'akacross/imgui_funcs.lua', 'akacross/interface.lua', 'akacross/keybinds.lua',
+    'akacross/notifications.lua', 'akacross/log.lua',
+    'akacross/font_atlas.lua', 'akacross/fonts.lua', 'akacross/hotkeys.lua', 'akacross/imgui_funcs.lua', 'akacross/interface.lua', 'akacross/keybinds.lua',
     'akacross/player.lua', 'akacross/scale.lua', 'akacross/style.lua', 'akacross/textures.lua', 'akacross/ui.lua', 'akacross/window.lua',
     'akacross/overlay_client.lua', 'akacross/overlay_host.lua',
     'akacross/overlay_queue.lua', 'akacross/overlay_painter.lua',
     'akacross/overlay_windows.lua',
-    'fastmap/capture.lua', 'fastmap/fastmap.lua', 'fastmap/settings.lua',
-    'fastmap/textures.lua',
+    'fastmap/capture.lua', 'fastmap/fastmap.lua', 'fastmap/radar.lua', 'fastmap/settings.lua',
+    'fastmap/textures.lua', 'fastmap/tiles.lua',
     'fastmap/gps/astar.lua', 'fastmap/gps/config.lua', 'fastmap/gps/init.lua',
     'fastmap/gps/nodes.lua', 'fastmap/gps/poi.lua', 'fastmap/gps/render_map.lua',
     'fastmap/gps/route.lua',
@@ -269,6 +287,11 @@ local playerM     = modules.playerM
 local claimsM     = modules.claimsM
 local sampev      = modules.sampev
 local fa          = modules.fa
+
+-- The script's logger (akacross.log): errors and warnings to moonloader.log,
+-- info and above to logs\akacross.log as well, shared with the other mods.
+local logM = modules.logM
+local log = logM.setup{name = scriptName}
 imgui_funcs       = modules.imgui_funcs  -- global: fastmap.lua reads it directly
 colors            = modules.colors       -- global: fastmap.lua calls colors.convertColor
 
@@ -363,6 +386,10 @@ Files = {
     mapDds     = asset('sa_map.dds'),
     mapHDDds   = asset('sa_map_hd.dds'),
     mapIconsDds= asset('sa_map_icons.dds'),
+    -- detail levels, streamed per cell by fastmap.tiles; no PNG variant
+    mapTiles512    = Paths.assets .. 'sa_map_tiles_512.pak',
+    mapHDTiles512  = Paths.assets .. 'sa_map_hd_tiles_512.pak',
+    mapHDTiles1024 = Paths.assets .. 'sa_map_hd_tiles_1024.pak',
     fawesome5  = Paths.fonts .. 'fa-solid-900.ttf',
     samsungSans= Paths.fonts .. 'SamsungSans-Medium.ttf',
     trebucbd   = getFolderPath(0x14) .. '\\trebucbd.ttf',
@@ -383,7 +410,9 @@ setChatTag(scriptName)
 -- it with a type check, so a missing one would be silent rather than fatal.
 debugEnabled = new.bool(false)
 function debugMessage(msg, toLog, toChat)
-    if toLog ~= false then print(("[%s] %s"):format(shortName:upper(), tostring(msg))) end
+    -- one finished line from anywhere in the mod (gps, the texture loader):
+    -- the level comes from its words, so failures still reach moonloader.log
+    if toLog ~= false then log.line(tostring(msg)) end
     if toChat and debugEnabled[0] then formattedAddChatMessage(tostring(msg)) end
 end
 
@@ -612,10 +641,19 @@ FastMap = {
     IconPadding = new.float[1](12.0),
     MiniMapIconPadding = new.float[1](6.0),
 
-    -- Starting zoom, per map, persisted. The wheel still zooms freely; this is
-    -- what each map opens at.
+    -- Starting zoom of the full map, persisted. The wheel still zooms freely;
+    -- this is what it opens at.
     Zoom = new.float[1](2.0),
-    MiniMapZoom = new.float[1](1.0),
+
+    -- The mini map has no zoom setting of its own any more. Like the radar it
+    -- replaces, its radius is the radar range - 180 on foot, out to 350 with
+    -- speed or a plane's altitude - and these three presets MULTIPLY that
+    -- range (fastmap.radar explains why a multiplier and not an override).
+    -- The zoom key steps through them, GTA V style, and the change eases in.
+    -- 1.0 is the game's own radar. MiniMapZoomPreset is 0-based: the middle
+    -- one is the default, and the first press zooms out.
+    MiniMapZoomPresets = new.float[3](0.6, 1.0, 1.8),
+    MiniMapZoomPreset = new.int(1),
 
     -- The mini map's own scale, over the RESOLUTION factor - deliberately not
     -- the UI scale slider, exactly as the driving mod's gauge works. The mini
@@ -675,6 +713,56 @@ FastMap = {
 -- the config, the renderer and the UI cannot drift apart.
 ICON_SIZE_KEYS = {"Checkpoint", "Icon", "Vehicle", "Player", "MainPlayer", "Compass"}
 
+--[[
+    How the maps look: the Compass and Style tabs, saved in style.json.
+
+    Per map, like every setting both maps have: a compass or an outline that
+    reads well on a full-screen map is rarely right on a 350px mini map. The
+    defaults are what the maps drew before any of this was a setting, so an
+    upgrade changes nothing on screen. Colours are ImVec4 and carry alpha.
+
+    A function, not a literal, so the settings tabs can ask for a fresh set to
+    reset one map's values to.
+]]
+local function newMapStyle()
+    return {
+        Compass = {
+            Show = new.bool(true),
+            NorthOnly = new.bool(false),
+            Box = imgui.ImVec4(0, 0, 0, 0.6),
+            Border = imgui.ImVec4(1, 1, 1, 1),
+            Letter = imgui.ImVec4(1, 1, 1, 1),
+            BorderWidth = new.float[1](2.0),
+            Rounding = new.float[1](0.22),    -- of the box's side: 0 square, 0.5 round
+            LetterScale = new.float[1](1.0),
+            Inset = new.float[1](0.0),        -- px further in from the map's edge
+            Opacity = new.float[1](1.0),
+        },
+        -- times the alpha the server gave each zone
+        GangZoneOpacity = new.float[1](1.0),
+        Markers = {
+            -- every height marker's outline and your arrow's; its alpha is
+            -- multiplied by the marker's own, so a half-hidden player keeps a
+            -- half-hidden outline
+            Outline = imgui.ImVec4(0, 0, 0, 1),
+            OutlineWidth = new.float[1](1.0), -- times each marker type's own width
+            You = imgui.ImVec4(0xAF / 255, 0xAF / 255, 0xAF / 255, 0.95),
+            Vehicle = imgui.ImVec4(0x8A / 255, 0xBF / 255, 0xF5 / 255, 0.5),
+        },
+        -- the map image only; markers, turfs and the route are not dimmed
+        MapBrightness = new.float[1](1.0),
+        MapOpacity = new.float[1](1.0),
+    }
+end
+
+Style = {
+    FastMap = newMapStyle(),
+    MiniMap = newMapStyle(),
+    -- The compass letters' face on both maps: the atlas bakes it once. A family
+    -- name from the font picker; empty is the mod's own face.
+    CompassFont = '',
+}
+
 -- Built by the module so every key and default lives next to the code that
 -- reads it; the entry only owns the global.
 Gps = require('fastmap.gps.config').build()
@@ -703,6 +791,10 @@ Keybinds = {
     -- autobind used.
     GpsWaypoint = {Toggle = new.bool(true), Keys = {VK_MENU, VK_N}, Types = {'KeyDown', 'KeyPressed'}},
     GpsClear = {Toggle = new.bool(true), Keys = {VK_MENU, VK_J}, Types = {'KeyDown', 'KeyPressed'}},
+    -- Steps the mini map through its three zoom presets, GTA V style. A bind
+    -- missing from an older keybinds.json keeps this default: the clear hook
+    -- only empties the binds the file restores.
+    MiniMapZoom = {Toggle = new.bool(true), Keys = {VK_Z}, Types = {'KeyPressed'}},
 }
 
 -- Captured here, before any config machinery has touched the table: the clear
@@ -728,7 +820,7 @@ menu = {
     FastMap = descriptor('FastMap', {
         pivot = imgui.ImVec2(0.5, 0.5),
         size = imgui.ImVec2(0, 0),    -- filled by the sizer: screen minus EdgePadding
-        dragging = new.bool(true),
+        -- No `dragging`: the full map is never moved, see its sizer.
         titlebarHeight = new.int(-1),
         borderSize = FastMap.BorderSize,
         overlay = new.bool(true),
@@ -789,7 +881,10 @@ customMapData = {
         zoom = new.float(2.0),
         targetZoom = new.float(2.0),
         minZoom = new.float(0.525),
-        maxZoom = new.float(3.0),
+        -- 4: a cell 1024 px across, which the satellite map's 1024 px detail
+        -- tiles fill at about 1:1. It was 3 while the atlas was the only image
+        -- and even that blurred. The Start zoom slider reads this limit.
+        maxZoom = new.float(4.0),
         zooming = new.bool(false),
         zoomAnchorWorldX = nil,
         zoomAnchorWorldY = nil,
@@ -853,7 +948,10 @@ customMapData = {
 -- Order matters: fastmap.lua runs its ffi.cdef at load, and fastmap.capture
 -- casts against `struct stGangzonePool` from it.
 local texturesM = require('fastmap.textures')
+local tilesM    = require('fastmap.tiles')
 local fastmapM  = require('fastmap.fastmap')
+local radarM    = require('fastmap.radar')
+radarM.setLog(log)
 local gpsM      = require('fastmap.gps')
 local settingsM = require('fastmap.settings')
 
@@ -876,7 +974,7 @@ local function migrateFromAutobind()
         files = {'fastmap.json', 'gps.json', 'gps_poi.json', 'gps_graph.bin'},
         onCopy = function(name)
             local suffix = name == 'gps_graph.bin' and ' (road graph cache)' or ' from autobind'
-            print(("[%s] migrated %s%s"):format(shortName:upper(), name, suffix))
+            log.info("migrated %s%s", name, suffix)
         end,
     }
 end
@@ -909,6 +1007,7 @@ local cfg = configM.open('fastmap')
         end
     })
     :register('gps', Gps)
+    :register('style', Style)
     :register('settings', Settings)
     :register('windows', Windows)
     :register('keybinds', Keybinds, {
@@ -928,16 +1027,14 @@ cfg:load()
 if keybindsM.noneBound(Keybinds) then
     keybindsM.restoreDefaults(Keybinds, KEYBIND_DEFAULTS)
     cfg:save('keybinds')
-    print(("[%s] every keybind was empty (first-build config); restored the defaults")
-        :format(shortName:upper()))
+    log.warn("every keybind was empty (first-build config); restored the defaults")
 end
 
 if seedMiniMapIconSizes then
     for _, k in ipairs(ICON_SIZE_KEYS) do
         FastMap.MiniMapIconSizes[k][0] = FastMap.IconSizes[k][0]
     end
-    print(("[%s] marker sizes split per map; the mini map inherited your existing set")
-        :format(shortName:upper()))
+    log.info("marker sizes split per map; the mini map inherited your existing set")
 end
 
 -- Never restored open: a settings window in your face every launch is a
@@ -957,27 +1054,27 @@ Windows.states.Settings[0] = false
 -- cannot self-heal a missing atlas and says so.
 local ASSETS_URL = "https://gitlab.com/akacross/assets/-/raw/main/"
 
+local function newAssetInstaller()
+    return deps.newInstaller{
+        resourceDir = Paths.assets,
+        resourceUrl = ASSETS_URL,
+        log = log.scope('assets').line,
+        onProgress = function(p)
+            if p.status == "downloading" and p.total > 0 then
+                log.info("assets %d/%d %s", p.done, p.total, p.current or "")
+            end
+        end,
+    }
+end
+
 local function downloadAssets(missing)
     if #missing == 0 then return end
 
     if not (okDeps and deps and deps.newInstaller) then
-        print(("[%s] %d map asset(s) missing and akacross.deps is unavailable; "
-            .. "put sa_map*.dds (or .png) in %s")
-            :format(shortName:upper(), #missing, Paths.assets))
+        log.warn("%d map asset(s) missing and akacross.deps is unavailable; "
+            .. "put sa_map*.dds (or .png) in %s", #missing, Paths.assets)
         return
     end
-
-    local installer = deps.newInstaller{
-        resourceDir = Paths.assets,
-        resourceUrl = ASSETS_URL,
-        log = function(msg) print(("[%s] %s"):format(shortName:upper(), msg)) end,
-        onProgress = function(p)
-            if p.status == "downloading" and p.total > 0 then
-                print(("[%s] assets %d/%d %s")
-                    :format(shortName:upper(), p.done, p.total, p.current or ""))
-            end
-        end,
-    }
 
     -- DDS only: it is the variant the loader prefers and the one that costs
     -- ~nothing to decode. If a DDS 404s, validate() rejects the error page and
@@ -993,23 +1090,79 @@ local function downloadAssets(missing)
         }
     end
 
-    print(("[%s] fetching %d missing map asset(s), this is a large download")
-        :format(shortName:upper(), #files))
+    log.warn("fetching %d missing map asset(s), this is a large download", #files)
 
-    installer:download(files, function(ok, invalid)
+    newAssetInstaller():download(files, function(ok, invalid)
         for _, f in ipairs(invalid or {}) do
-            print(("[%s] asset failed: %s (%s)")
-                :format(shortName:upper(), f.url, tostring(f.reason)))
+            log.error("asset failed: %s (%s)", f.url, tostring(f.reason))
         end
         -- Re-check either way: a partial success still unlocks what did arrive.
         checkAssets()
         if ok then
-            print(("[%s] map assets ready"):format(shortName:upper()))
+            log.info("map assets ready")
             texturesM.want("map")
             texturesM.want("mapIcons")
         end
     end)
 end
+
+--[[
+    A detail pack fastmap.tiles wants and does not have: the first time the
+    map is zoomed in far enough to use it, once a session, and only for the
+    style on screen - so the satellite's 126 MB is never fetched for someone
+    who does not use it.
+
+    The download goes to <pack>.part and is renamed into place once it has
+    validated. The tiles module looks for a missing pack every few seconds,
+    and a pack under the real name that is still arriving would read as
+    truncated.
+]]
+local function fetchTilePack(key)
+    local path = Files[key]
+    local name = path:match("([^\\/]+)$")
+    if not (okDeps and deps and deps.newInstaller) then
+        log.warn("%s is missing and akacross.deps is unavailable; put it in %s", name, Paths.assets)
+        return
+    end
+    local part = path .. ".part"
+    log.info("fetching the map detail pack %s", name)
+    newAssetInstaller():download({{url = ASSETS_URL .. name, path = part}}, function(ok, invalid)
+        for _, f in ipairs(invalid or {}) do
+            log.error("asset failed: %s (%s)", f.url, tostring(f.reason))
+        end
+        if not ok then return end
+        -- A dropped connection can still report the download finished. A
+        -- short pack under the real name would read as damaged every session,
+        -- and a missing one is fetched again next time, so only a whole one
+        -- is installed.
+        local whole, why = tilesM.check(part)
+        if not whole then
+            os.remove(part)
+            log.error("%s arrived incomplete (%s); it will be fetched again next session", name, tostring(why))
+            return
+        end
+        local installed, err = deps.installFile(part, path)
+        if installed then
+            log.info("map detail pack %s ready", name)
+        else
+            log.error("could not install %s: %s", name, tostring(err))
+        end
+    end)
+end
+
+tilesM.setup{
+    imgui = imgui,
+    -- per style, the pack keys in Files, smallest tiles first
+    levels = {
+        map = {"mapTiles512"},
+        mapHD = {"mapHDTiles512", "mapHDTiles1024"},
+    },
+    resolve = function(key)
+        local path = Files[key]
+        return path and doesFileExist(path) and path or nil
+    end,
+    fetch = fetchTilePack,
+}
 
 -- ---------------------------------------------------------------------------
 -- Ownership
@@ -1024,7 +1177,7 @@ if claimsM then
     claimsM.claim('map.render', 'gps.route', 'keybind.map')
     local taken = claimsM.deferring('map.render')
     if taken then
-        print(("[%s] %s owns map.render; standing down"):format(shortName:upper(), taken))
+        log.info("%s owns map.render; standing down", taken)
     end
 end
 
@@ -1071,6 +1224,22 @@ fontData = {
 
 local fontPaths = { Files.samsungSans, Files.trebucbd }
 local fontDefaultPath
+
+--[[
+    The compass letters' face: the Compass tab's pick when the font list vouches
+    for it, else the mod's own face. Only a LISTED family is baked - a symbol
+    font typed into the picker bakes a face with no glyphs, and AddText on that
+    dereferences a null (akacross.ui.fontCombo has the story).
+]]
+local fontsM = require('akacross.fonts')
+local function compassFontPath()
+    local family = Style.CompassFont
+    if type(family) == 'string' and family ~= '' and fontsM.isListedFamily(family) then
+        local path = fontsM.resolve(family, 0)
+        if path and doesFileExist(path) then return path end
+    end
+    return fontDefaultPath
+end
 local windows   -- forward declaration: commitUIScale runs before the registry exists
 
 --[[
@@ -1091,7 +1260,7 @@ local fontAtlas = fontAtlasM.new{
         fontData.x2large.size[0] = scaleM.font(fontData.x2large.base)
         fontData.x2large.ptr = fonts:AddFontFromFileTTF(fontDefaultPath, fontData.x2large.size[0])
         fontData.mapOverlay.size[0] = mapOverlayFontPx()
-        fontData.mapOverlay.ptr = fonts:AddFontFromFileTTF(fontDefaultPath, fontData.mapOverlay.size[0])
+        fontData.mapOverlay.ptr = fonts:AddFontFromFileTTF(compassFontPath(), fontData.mapOverlay.size[0])
         if fa then
             imgui_funcs.loadFontIcons(true, fontData.x2large.size[0], fa.min_range, fa.max_range, Files.fawesome5)
         end
@@ -1152,12 +1321,12 @@ imgui.OnInitialize(function()
             :AddFontFromFileTTF(fontDefaultPath, fontData.x2large.size[0])
         fontData.mapOverlay.size[0] = mapOverlayFontPx()
         fontData.mapOverlay.ptr = imgui.GetIO().Fonts
-            :AddFontFromFileTTF(fontDefaultPath, fontData.mapOverlay.size[0])
+            :AddFontFromFileTTF(compassFontPath(), fontData.mapOverlay.size[0])
         if fa then
             imgui_funcs.loadFontIcons(true, fontData.x2large.size[0], fa.min_range, fa.max_range, Files.fawesome5)
         end
     else
-        print(("[%s] no usable font found; labels will not draw"):format(shortName:upper()))
+        log.warn("no usable font found; labels will not draw")
     end
 
     -- The theme. Every metric in it is in scaled pixels, so it is re-applied
@@ -1229,9 +1398,27 @@ local function mapVisible()
 end
 
 menu.FastMap.conditions = function() return mapVisible() end
+--[[
+    The full map is the middle of the screen, always: its position is derived
+    here, every time the sizes are rebuilt, and it is not draggable.
+
+    It used to be a saved, draggable anchor like every other window's, set to
+    the screen centre once, at the first load. Nothing ever put it back. A
+    drag of the map window, or clamp() moving a centre saved at another
+    resolution, parks it against the edge bound, and the map stays there in
+    every session after: a 1920x1080 config holding 942, 522 is the map pinned
+    18 px up and left, which is the border/2 bound exactly (default border 12,
+    gap 24). With the map filling the screen a drag could only ever move it
+    within that margin, so there was nothing to lose by taking it away.
+
+    The gap is at least half the frame's width, so the frame never runs off
+    the edge and clamp() has no reason to move a centred map.
+]]
 menu.FastMap.sizer = function(size)
-    local pad = FastMap.EdgePadding[0]
+    local pad = math.max(FastMap.EdgePadding[0], FastMap.BorderSize[0] / 2)
     size.x, size.y = screenRes.x - pad * 2, screenRes.y - pad * 2
+    local pos = menu.FastMap.pos
+    pos.x, pos.y = screenRes.x / 2, screenRes.y / 2
 end
 -- Both maps draw their own frame. ImGui's is held at zero rather than fed the
 -- border and rounding settings: it has no circular window, and its rounded rect
@@ -1273,8 +1460,18 @@ menu.FastMap.onClose = function() centerPlayerOnMap[0] = false end
     the descriptor). Under a screen-sized window there would be nothing to see
     or drag either.
 ]]
+--[[
+    And hidden whenever the game would not draw its radar: the pause menu, a
+    full fade, cutscene borders, a script or SA-MP hiding the radar, the vital
+    stats replacing it, walking through a door, Radar Mode Off, and the rest of
+    the list in fastmap.radar.hiddenReason (docs/RADAR_PARITY.md has each one
+    against its line in gta-reversed). Flashing and partial fades are not here:
+    they are per-frame looks, drawn by the map itself, not reasons to close
+    the window.
+]]
 menu.MiniMap.conditions = function()
     return owns('map.render') and FastMap.MiniMapEnable[0] and overlaysAllowed()
+        and radarM.hiddenReason() == nil
 end
 --- Resolution factor x the mini map's own scale. NOT scaleM.i(), which folds
 --- in the UI slider and the DPI - see MiniMapScale.
@@ -1288,7 +1485,13 @@ menu.MiniMap.sizer = function(size)
     size.y = math.floor(FastMap.MiniMapSize[1] * f + 0.5)
     scaleM.clampToScreen(size)
 end
-menu.MiniMap.style = mapWindowStyle
+-- DoFade draws over the HUD, so a fading screen dims the radar with it. Alpha
+-- reaches every colour the map builds with GetColorU32; the textures, which
+-- are drawn with a literal white, take a matching tint (fastmap.lua drawTint).
+menu.MiniMap.style = function(p)
+    mapWindowStyle(p)
+    p:varFloat(imgui.StyleVar.Alpha, radarM.alpha())
+end
 menu.MiniMap.draw = function() fastmapM.renderMap("MiniMap") end
 
 windows:add('FastMap', menu.FastMap)
@@ -1403,6 +1606,8 @@ local KEYBIND_ROWS = {
      desc = 'Routes to the map waypoint in one press. Defaults to ALT + N.'},
     {key = 'GpsClear', label = 'Clear Route', trigger = 'KeyPressed',
      desc = 'Drops the active route. Defaults to ALT + J.'},
+    {key = 'MiniMapZoom', label = 'Mini Map Zoom', trigger = 'KeyPressed',
+     desc = 'Steps the mini map through its three zoom presets (Mini Map tab). Defaults to Z.'},
 }
 
 --- Height for a tab body: measured, never guessed. akacross.style owns the
@@ -1447,6 +1652,21 @@ windows:add('Fast Map Settings', {
             if imgui.BeginTabItem("Mini Map") then
                 if imgui.BeginChild("##fmMiniBody", bodySize(), false) then
                     settingsM.renderMiniMapSettings()
+                end
+                imgui.EndChild()
+                imgui.EndTabItem()
+            end
+            -- How both maps look, per map (Style in this file).
+            if imgui.BeginTabItem("Compass") then
+                if imgui.BeginChild("##fmCompassBody", bodySize(), false) then
+                    settingsM.renderCompassSettings()
+                end
+                imgui.EndChild()
+                imgui.EndTabItem()
+            end
+            if imgui.BeginTabItem("Style") then
+                if imgui.BeginChild("##fmStyleBody", bodySize(), false) then
+                    settingsM.renderStyleSettings()
                 end
                 imgui.EndChild()
                 imgui.EndTabItem()
@@ -1508,7 +1728,7 @@ windows:add('Fast Map Settings', {
                             -- this the toggle does nothing until a relaunch.
                             if FastMap.UseHD[0] then texturesM.want("mapHD") end
                         end
-                        imgui_funcs.CustomTooltip("Higher-resolution map image for both the full map and the mini map.\nSharper, and a larger texture in memory.")
+                        imgui_funcs.CustomTooltip("The satellite map instead of the drawn one, on both maps.\nZoomed in, both stream sharper tiles for what is on screen;\nthe satellite's are a larger download the first time.")
                     end)
                 end
                 imgui.EndChild()
@@ -1545,6 +1765,7 @@ windows:add('Fast Map Settings', {
 })
 
 settingsM.setScaleCallback(function() uiScaleDirty = true end)
+settingsM.setStyleDefaults(newMapStyle)
 settingsM.setSizeCallback(function()
     windows:buildSizes()
     -- marker sizes are derived from the per-map size set x zoom x per-map
@@ -1557,12 +1778,11 @@ end)
 windows:buildSizes()
 scaleM.onRebuild(function() windows:buildSizes() end)
 
--- Starting zoom per map, from the saved settings. The wheel still moves it
--- freely afterwards; this is only what each map opens at.
+-- Starting zoom of the full map, from the saved settings. The wheel still
+-- moves it freely afterwards; this is only what it opens at. The mini map's
+-- zoom is derived per frame from the radar range, so it has nothing to seed.
 customMapData.FastMap.zoom[0] = FastMap.Zoom[0]
 customMapData.FastMap.targetZoom[0] = FastMap.Zoom[0]
-customMapData.MiniMap.zoom[0] = FastMap.MiniMapZoom[0]
-customMapData.MiniMap.targetZoom[0] = FastMap.MiniMapZoom[0]
 
 fastmapM.fastmapIconSizesUpdate("FastMap")
 fastmapM.fastmapIconSizesUpdate("MiniMap")
@@ -1598,6 +1818,16 @@ notification.AttachCursor(cursorM, scriptName)
 -- ---------------------------------------------------------------------------
 local KEYMODE_HOLD, KEYMODE_TOGGLE = 0, 1
 
+--- Select the next mini map zoom preset, wrapping after the third. The
+--- change itself eases in (fastmap.radar.easeZoom); this only moves the
+--- target. Returns the new 0-based index.
+local ZOOM_PRESET_COUNT = 3
+local function cycleMiniMapZoom()
+    local idx = (FastMap.MiniMapZoomPreset[0] + 1) % ZOOM_PRESET_COUNT
+    FastMap.MiniMapZoomPreset[0] = idx
+    return idx
+end
+
 local keyFunctions = {
     GpsWaypoint = function()
         local ok, err = gpsM.routeToWaypoint()
@@ -1608,6 +1838,12 @@ local keyFunctions = {
     GpsClear = function()
         gpsM.clear()
         formattedAddChatMessage("GPS: route cleared.")
+    end,
+    MiniMapZoom = function()
+        -- Only while there is a mini map to zoom: a hidden one would take the
+        -- press silently and open at a zoom you never saw it change to.
+        if not (FastMap.MiniMapEnable[0] and menu.MiniMap.open[0]) then return end
+        cycleMiniMapZoom()
     end,
     FastMap = function()
         if not FastMap.Enable[0] then return end
@@ -1655,37 +1891,47 @@ local pollKeybinds = keybindsM.poller(Keybinds, keyFunctions, {
     allow = function()
         -- A rebind in progress must not also fire the bind it is rebinding.
         if settingsM.isCapturing() or not owns('keybind.map') then return false end
-    --[[
-        Hold-mode release, checked BEFORE the chat guard on purpose.
+        --[[
+            Hold-mode release, checked BEFORE the chat guard on purpose.
 
-        If this sat behind the guard, opening chat while the key was held would
-        strand the map open: the release would arrive during a guarded frame and
-        be dropped. Closing is never the unsafe direction, so it is unguarded.
-        autobind placed its equivalent outside the guard for the same reason.
-    ]]
-    local mapBind = Keybinds.FastMap
-    if FastMap.KeyMode[0] == KEYMODE_HOLD and mapBind and #mapBind.Keys > 0 then
-        if wasKeyReleased(mapBind.Keys[#mapBind.Keys]) then
-            menu.FastMap.open[0] = false
+            If this sat behind the guard, opening chat while the key was held would
+            strand the map open: the release would arrive during a guarded frame and
+            be dropped. Closing is never the unsafe direction, so it is unguarded.
+            autobind placed its equivalent outside the guard for the same reason.
+        ]]
+        local mapBind = Keybinds.FastMap
+        if FastMap.KeyMode[0] == KEYMODE_HOLD and mapBind and #mapBind.Keys > 0 then
+            if wasKeyReleased(mapBind.Keys[#mapBind.Keys]) then
+                menu.FastMap.open[0] = false
+            end
         end
-    end
 
-    --[[
-        ALL FIVE guards, unlike the overlays above.
+        --[[
+            ALL FIVE guards, unlike the overlays above.
 
-        A bind is a keypress, and every one of these states means the keypress
-        belongs to something else: typing in chat, answering a dialog, the
-        scoreboard, the SAMPFUNCS console, the pause menu. Without this,
-        pressing M while writing a message opens the map and eats the M.
+            A bind is a keypress, and every one of these states means the keypress
+            belongs to something else: typing in chat, answering a dialog, the
+            scoreboard, the SAMPFUNCS console, the pause menu. Without this,
+            pressing M while writing a message opens the map and eats the M.
 
-        This is the same predicate autobind's keybind loop used
-        (keybinds.lua:295) - the overlays get the lenient set, the binds get
-        the strict one, and the difference is deliberate.
-    ]]
-        return checkChatDialogScoreboardConsolePause(true, true, true, true, true)
+            This is the same predicate autobind's keybind loop used
+            (keybinds.lua:295) - the overlays get the lenient set, the binds get
+            the strict one, and the difference is deliberate.
+        ]]
+        if not checkChatDialogScoreboardConsolePause(true, true, true, true, true) then
+            return false
+        end
+        -- A focused ImGui text field, in this mod or any other drawn through
+        -- akacross.window: the Z you type into a field is not a zoom. Guarded
+        -- for an older shared window.lua that predates the call.
+        if windowM.textInputActive then
+            local ok, active = pcall(windowM.textInputActive)
+            return ok and not active
+        end
+        return true
     end,
     report = function(name, err)
-        print(("[%s] bind %s error: %s"):format(shortName:upper(), name, tostring(err)))
+        log.error("bind %s error: %s", name, tostring(err))
     end,
 })
 
@@ -1859,7 +2105,7 @@ function main()
     -- ---------------------------------------------------------------------
     -- /fastmap - the map
     -- ---------------------------------------------------------------------
-    local fmVerbs, fmOrder = {}, {"settings", "open", "close", "mini", "hd"}
+    local fmVerbs, fmOrder = {}, {"settings", "open", "close", "mini", "zoom", "hd", "log"}
     fmVerbs["settings"] = {desc = "open this settings window", run = function()
         Windows.states.Settings[0] = not Windows.states.Settings[0]
     end}
@@ -1873,10 +2119,49 @@ function main()
     fmVerbs["mini"] = {desc = "toggle the mini map", run = function()
         toggleSetting(FastMap.MiniMapEnable, "Mini map")
     end}
+    -- /fm zoom            next preset (what the zoom key does)
+    -- /fm zoom 2          select preset 2
+    -- /fm zoom 3 1.8      set preset 3 to 1.8x the radar range, and select it
+    -- Values are saved straight away; the key and the settings tab edit the
+    -- same three cells.
+    local function describePresets()
+        local p, a = FastMap.MiniMapZoomPresets, FastMap.MiniMapZoomPreset[0]
+        local parts = {}
+        for i = 0, ZOOM_PRESET_COUNT - 1 do
+            parts[#parts + 1] = ("%s%d: %.2fx"):format(i == a and ">" or "", i + 1, p[i])
+        end
+        return table.concat(parts, "   ")
+    end
+    fmVerbs["zoom"] = {usage = "zoom [1-3] [multiplier]",
+        desc = "step or set the mini map zoom presets (x the radar range)", run = function(rest, cmd)
+        local slot, value = (rest or ""):match("^%s*(%d)%s*([%d%.]*)%s*$")
+        if (rest or ""):match("^%s*$") then
+            cycleMiniMapZoom()
+        elseif not slot or tonumber(slot) < 1 or tonumber(slot) > ZOOM_PRESET_COUNT then
+            say(("USAGE: /%s zoom [1-%d] [multiplier]"):format(cmd, ZOOM_PRESET_COUNT), clr_GREY)
+            return
+        else
+            local i = tonumber(slot) - 1
+            if value ~= "" then
+                local v = tonumber(value)
+                if not v or v < 0.25 or v > 4.0 then
+                    say("Zoom: the multiplier must be between 0.25 and 4.0.", clr_YELLOW)
+                    return
+                end
+                FastMap.MiniMapZoomPresets[i] = v
+            end
+            FastMap.MiniMapZoomPreset[0] = i
+        end
+        cfg:save('fastmap')
+        say("Mini map zoom  " .. describePresets(), clr_GREY)
+    end}
     fmVerbs["hd"] = {desc = "toggle the high-resolution map texture", run = function()
         toggleSetting(FastMap.UseHD, "HD map texture")
         if FastMap.UseHD[0] then texturesM.want("mapHD") end
     end}
+
+    fmVerbs["log"] = {usage = "log [level|area]", desc = "what fastmap shows in chat (akacross.log)",
+        run = function(rest, cmd) log.reply(rest, ("/%s log"):format(cmd)) end}
 
     -- Bare /fastmap opens the settings: it is what the command was already
     -- doing, and the map itself has a key.
@@ -1897,7 +2182,7 @@ function main()
     sampRegisterChatCommand("fastmap", function(p) fastmapCommand("fastmap", p) end)
     sampRegisterChatCommand("fm",      function(p) fastmapCommand("fm", p) end)
 
-    print(("[%s] ready - /fgps and /fastmap (both take `help`)"):format(shortName:upper()))
+    log.info("ready - /fgps and /fastmap (both take `help`)")
 
     --[[
         Post-connect init, in its own thread so the main loop (texture pump,
@@ -1921,8 +2206,7 @@ function main()
             radarTrace = modules.ffi.cast("struct tRadarTrace*", 0xBA86F0)
         end)
         if not ok then
-            print(("[%s] could not read the radar trace: %s")
-                :format(shortName:upper(), tostring(err)))
+            log.error("could not read the radar trace: %s", tostring(err))
         end
 
         -- prime the gangzone pool cache the turf overlay reads
@@ -1944,32 +2228,33 @@ function main()
         debugMessage("fast map initialized", true, false)
     end)
 
-    local radarHidden = false
     while true do
         wait(0)
 
         pollKeybinds()
 
-        if owns('map.render') then
-            -- The full map replaces the game radar rather than covering it:
-            -- displayRadar(false) stops CHud::DrawRadar. Only touched on an
-            -- edge, so nothing else fighting for the radar gets stomped every
-            -- tick.
-            -- The minimap is what REPLACES the game radar, so it drives this;
-            -- the full map covers the screen anyway. Either one showing means
-            -- the radar stays off.
-            local wantHidden = FastMap.MiniMapEnable[0]
-                or (FastMap.Enable[0] and menu.FastMap.open[0])
-            if wantHidden ~= radarHidden then
-                displayRadar(not wantHidden)
-                radarHidden = wantHidden
-            end
-        elseif radarHidden then
-            displayRadar(true)   -- handing over: give the radar back
-            radarHidden = false
-        end
+        -- The minimap is what REPLACES the game radar, so it drives this; the
+        -- full map covers the screen anyway. Either one enabled means the game
+        -- radar stays off - by stubbing CHud::DrawRadar, not with displayRadar,
+        -- so the flag scripts and SA-MP hide the radar with stays theirs and
+        -- the mini map can obey it (fastmap.radar.hideGameRadar). Idempotent,
+        -- so calling it every tick costs a comparison.
+        radarM.hideGameRadar(owns('map.render') and (FastMap.MiniMapEnable[0]
+            or (FastMap.Enable[0] and menu.FastMap.open[0])))
 
         texturesM.pump()
+        -- after the overview's pump: it frees tiles, and it must run here in
+        -- the main loop, never inside a frame that may have drawn them
+        tilesM.pump()
+
+        -- screenRes was read once, at load. A resolution change in the game's
+        -- display menu left the full map sized and centred for the old one;
+        -- the scale rebuild re-runs every sizer, the factor and the fonts.
+        local sw, sh = getScreenResolution()
+        if sw ~= screenRes.x or sh ~= screenRes.y then
+            screenRes.x, screenRes.y = sw, sh
+            uiScaleDirty = true
+        end
 
         if owns('gps.route') then
             local ok, err = pcall(gpsM.tick)
@@ -1989,7 +2274,7 @@ function onScriptTerminate(scr, quitGame)
         -- and the renderer must not still be drawing while it does.
         terminating = true
         -- the radar is game state, not ours: never leave it hidden
-        pcall(function() displayRadar(true) end)
+        pcall(radarM.hideGameRadar, false)
         pcall(function() cfg:save() end)
         if claimsM then pcall(claimsM.shutdown) end
     end

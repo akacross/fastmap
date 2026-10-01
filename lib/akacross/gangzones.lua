@@ -1,6 +1,16 @@
 -- Reconnect-safe access to SA-MP's gangzone pool.
 local ffi = require('ffi')
-local M = { _VERSION = '0.1.1' }
+local M = { _VERSION = '0.1.2' }
+-- Lines go to the script's logger (akacross.log: moonloader.log for warnings
+-- and errors, logs\akacross.log for info and above); plain print without it.
+local L do
+    local ok, logM = pcall(require, 'akacross.log')
+    L = (ok and type(logM) == 'table' and logM.scope) and logM.scope('gangzones') or setmetatable({}, {
+        __index = function() return function(fmt, ...)
+            print('[gangzones] ' .. (select('#', ...) > 0 and tostring(fmt):format(...) or tostring(fmt)))
+        end end})
+end
+
 
 --[[
     Declared one struct per pcall. As one block, a state where another library
@@ -45,7 +55,7 @@ function M.refresh()
             poolPtr, poolData = nil, nil
             if not castFailed then
                 castFailed = true
-                print('[akacross.gangzones] gangzone pool unavailable: ' .. tostring(data))
+                L.warn('gangzone pool unavailable: %s', tostring(data))
             end
         end
     end

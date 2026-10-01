@@ -60,7 +60,17 @@
     and centred text moves by a fraction.
 ]]
 
-local M = { _VERSION = '0.3.2' }
+local M = { _VERSION = '0.3.3' }
+-- Lines go to the script's logger (akacross.log: moonloader.log for warnings
+-- and errors, logs\akacross.log for info and above); plain print without it.
+local L do
+    local ok, logM = pcall(require, 'akacross.log')
+    L = (ok and type(logM) == 'table' and logM.scope) and logM.scope('draw_imgui') or setmetatable({}, {
+        __index = function() return function(fmt, ...)
+            print('[draw_imgui] ' .. (select('#', ...) > 0 and tostring(fmt):format(...) or tostring(fmt)))
+        end end})
+end
+
 
 local ffi = require('ffi')
 local bit = require('bit')
@@ -538,7 +548,7 @@ local function entryFor(family, configSize, flags, file, faceKey)
     if baked >= MAX_FONTS then
         if not cappedWarned then
             cappedWarned = true
-            print(('[akacross.draw_imgui] %d baked fonts is the cap; reusing the closest')
+            L.warn(('%d baked fonts is the cap; reusing the closest')
                 :format(MAX_FONTS))
         end
         return closestEntry(file, configSize)
@@ -765,7 +775,7 @@ local function rejectGlyphless()
                 entries[key] = nil
                 if not glyphless[entry.file] then
                     glyphless[entry.file] = true
-                    print(('[akacross.draw_imgui] %s baked with no usable glyphs - '
+                    L.warn(('%s baked with no usable glyphs - '
                            .. '%q cannot be drawn with it and was dropped')
                         :format(entry.file:match('[^\\/]+$') or entry.file,
                                 tostring(entry.family)))
@@ -1135,7 +1145,7 @@ end
 local function frameBefore()
     local ok, err = pcall(buildAtlas)
     if not ok then
-        print('[akacross.draw_imgui] atlas build error: ' .. tostring(err))
+        L.error('atlas build error: %s', tostring(err))
         pending = {}
     end
 end
@@ -1161,7 +1171,7 @@ local function frameDraw()
     if not ok then
         -- One frame's pass raising must not take the imgui frame down with it -
         -- that would leave the renderer between NewFrame and EndFrame.
-        print('[akacross.draw_imgui] draw pass error: ' .. tostring(err))
+        L.error('draw pass error: %s', tostring(err))
     end
 end
 
@@ -1292,7 +1302,7 @@ end
 -- ---------------------------------------------------------------------------
 local ok, err = draw.register('imgui', M)
 if not ok then
-    print('[akacross.draw_imgui] ' .. tostring(err))
+    L.error('%s', tostring(err))
 end
 
 return M

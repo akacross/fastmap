@@ -2,7 +2,10 @@
 local textures = require('akacross.textures')
 local imgui = require('akacross.mimgui')
 
-local M = { _VERSION = '0.2.1' }
+local M = { _VERSION = '0.2.2' }
+-- asset messages go to the script's logger (logs\akacross.log); bound late
+local logM = require('akacross.log')
+local logAssets = logM.scope('assets')
 
 -- Kept global while fastmap.fastmap still consumes the original entry API.
 imguiTextures = {map = nil, mapHD = nil, mapIcons = nil}
@@ -24,7 +27,7 @@ local loader = textures.new{
         if message:find('texture loader:', 1, true) then
             debugMessage(message, false, true)
         else
-            print('[assets] ' .. message)
+            logAssets.line(message)
         end
     end,
 }

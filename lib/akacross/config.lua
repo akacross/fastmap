@@ -42,7 +42,13 @@
 ]]
 
 local config = {}
-config._VERSION = '0.2.0'
+config._VERSION = '0.2.1'
+-- The default for this library's `log` option: the script's logger
+-- (akacross.log, level read from each line's words), or print without it.
+local DEFAULT_LOG do
+    local ok, logM = pcall(require, 'akacross.log')
+    DEFAULT_LOG = (ok and type(logM) == 'table' and logM.scope) and logM.scope('config').line or print
+end
 
 local cjc = require('akacross.carbJsonConfig')  -- the fork; see its header
 
@@ -142,7 +148,7 @@ function config.open(namespace, opts)
     return setmetatable({
         namespace = namespace,
         dir = dir,
-        log = opts.log or print,
+        log = opts.log or DEFAULT_LOG,
         order = {},     -- registration order, so load/save are deterministic
         entries = {},   -- name -> {table =, clear =, loaded =}
     }, Set)

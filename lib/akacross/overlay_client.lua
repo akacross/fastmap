@@ -1,5 +1,11 @@
 -- Only numbers, strings and JSON cross MoonLoader's separate Lua states.
-local M = {_VERSION = '0.1.2'}
+local M = {_VERSION = '0.1.4'}
+-- The default for this library's `log` option: the script's logger
+-- (akacross.log, level read from each line's words), or print without it.
+local DEFAULT_LOG do
+    local ok, logM = pcall(require, 'akacross.log')
+    DEFAULT_LOG = (ok and type(logM) == 'table' and logM.scope) and logM.scope('overlays').line or print
+end
 M.HOST = 'akacross.overlay_host'
 
 function M.new(name, priority, env)
@@ -12,7 +18,7 @@ function M.new(name, priority, env)
     local connect = env.connect or function()
         return import(getWorkingDirectory() .. '\\lib\\akacross\\overlay_host.lua')
     end
-    local log = env.log or print
+    local log = env.log or DEFAULT_LOG
     local reported = false
     local function failed(reason)
         if not reported then
@@ -137,6 +143,49 @@ function M.new(name, priority, env)
             return api.coveredAt(owner.id, owner.path, x, y)
         end)
         return ok and result == true
+    end
+
+    --[[
+        The shared toast stack (akacross.overlay_toasts): report this script's
+        toasts as "id:room,..." and get "id:offset,..." back, or nil when there
+        is no host, or it is older and has no stack, in which case the caller
+        stacks locally. An empty report retires this script from the stack.
+    ]]
+    function client:toasts(corner, report)
+        if not self:ready() or type(api.toasts) ~= 'function' then return nil end
+        local ok, result = pcall(function()
+            return api.toasts(owner.id, owner.path, corner, report)
+        end)
+        if not ok then
+            api, hostId = nil, nil
+            retry = clock() + 2
+            failed(result)
+            return nil
+        end
+        return type(result) == 'string' and result or nil
+    end
+
+    --- Whether the connected host has an export by that name. A host is a
+    --- separate script that can be older than this file (it stays loaded
+    --- across a mod's update until the game restarts), so a producer asks
+    --- before it relies on newer behaviour.
+    function client:supports(export)
+        return api ~= nil and type(api[export]) == 'function'
+    end
+
+    --- The widths the host drew this stream's tagged text at ({tag = px}),
+    --- or nil without a host that measures. See overlay_painter.
+    function client:widths(stream)
+        if not api or type(api.widths) ~= 'function' then return nil end
+        local ok, result = pcall(function()
+            return api.widths(owner.id, owner.path, stream)
+        end)
+        if not ok or type(result) ~= 'string' then return nil end
+        local out = {}
+        for tag, width in result:gmatch('([^:,]+):([^,]+)') do
+            out[tonumber(tag) or tag] = tonumber(width)
+        end
+        return out
     end
 
     --- True once the host is reachable, without forcing a connect attempt.

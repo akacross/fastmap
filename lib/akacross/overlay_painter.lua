@@ -1,10 +1,35 @@
 -- Resource ownership and replay. The host calls prepare BEFORE NewFrame;
 -- paint runs inside its otherwise empty mimgui frame.
-local M = {_VERSION = '0.2.0'}
+local M = {_VERSION = '0.3.0'}
 function M.new(native, im, imgui)
     local backends = {native = native, imgui = im}
     local cache = {}
     local p = {}
+
+    --[[
+        Widths of what is really drawn. A text command with `align` (0.3.0)
+        carries its anchor, not its left edge: the producer measured with its
+        own renderer, and in a mixed frame the text is drawn by ImGui, whose
+        glyphs are not GDI's - brackets, spaces and underscores come out
+        narrower, so right-aligned text stopped short of where it was put and
+        its drag box was wider than the text. Measured here, by the backend
+        that draws it, and memoised per font and string: the strings are HUD
+        values that change a few times a second at most. The memo is dropped
+        every couple of seconds as well, because an ImGui face can be re-baked
+        at a corrected size under the same handle in its first frames.
+    ]]
+    local widthMemo, memoSize, memoFrames = {}, 0, 0
+    local function drawnWidth(backend, key, handle, text)
+        local k = key .. '\0' .. text
+        local w = widthMemo[k]
+        if w then return w end
+        local plain = text:find('{', 1, true) and text:gsub('{%x%x%x%x%x%x}', '') or text
+        local ok, measured = pcall(backend.measure, handle, plain)
+        w = ok and tonumber(measured) or 0
+        if memoSize > 512 then widthMemo, memoSize = {}, 0 end
+        widthMemo[k], memoSize = w, memoSize + 1
+        return w
+    end
 
     function p:prepare(commands)
         -- A native drawing call does not guarantee that its GPU work has
@@ -14,7 +39,9 @@ function M.new(native, im, imgui)
         for _, c in ipairs(commands) do
             if c.backend == 'imgui' then composite = true; break end
         end
-        local used, prepared = {}, {}
+        local used, prepared, widths = {}, {}, {}
+        memoFrames = memoFrames + 1
+        if memoFrames >= 120 then widthMemo, memoSize, memoFrames = {}, 0, 0 end
         for _, c in ipairs(commands) do
             local target = composite and 'imgui' or c.backend
             local backend = backends[target]
@@ -45,6 +72,15 @@ function M.new(native, im, imgui)
                 end
                 args[1] = resource.handle
                 if resource.handle == nil then args = nil end
+                if args and kind == 'font' and (c.align or c.tag) and backend.measure then
+                    local w = drawnWidth(backend, key, resource.handle, args[2])
+                    if c.align then args[3] = args[3] - w * c.align end
+                    if c.tag and c.owner and c.name then
+                        local stream = c.owner .. ':' .. c.name
+                        widths[stream] = widths[stream] or {}
+                        widths[stream][c.tag] = w
+                    end
+                end
             end
             if args then prepared[#prepared + 1] = {backend = target, op = c.op, args = args} end
         end
@@ -58,7 +94,7 @@ function M.new(native, im, imgui)
             end
         end
         im.prepare()
-        return prepared
+        return prepared, widths
     end
 
     function p:paint(commands)
@@ -81,6 +117,7 @@ function M.new(native, im, imgui)
             end
             cache[key] = nil
         end
+        widthMemo, memoSize = {}, 0
     end
     return p
 end

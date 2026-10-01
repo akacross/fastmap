@@ -36,7 +36,23 @@
 ]]
 
 local deps = {}
-deps._VERSION = '0.8.2'  -- 0.8.1: planAssets persists the hashes it computed
+deps._VERSION = '0.9.1'  -- 0.9.0: plan() never manages another mod's own files and never downgrades a newer copy on _COMPAT alone; 0.8.1: planAssets persists the hashes it computed
+-- The default for this library's `log` option: the script's logger
+-- (akacross.log, level read from each line's words), or print without it.
+local DEFAULT_LOG do
+    local ok, logM = pcall(require, 'akacross.log')
+    DEFAULT_LOG = (ok and type(logM) == 'table' and logM.scope) and logM.scope('deps').line or print
+end
+-- Lines go to the script's logger (akacross.log: moonloader.log for warnings
+-- and errors, logs\akacross.log for info and above); plain print without it.
+local L do
+    local ok, logM = pcall(require, 'akacross.log')
+    L = (ok and type(logM) == 'table' and logM.scope) and logM.scope('deps') or setmetatable({}, {
+        __index = function() return function(fmt, ...)
+            print('[deps] ' .. (select('#', ...) > 0 and tostring(fmt):format(...) or tostring(fmt)))
+        end end})
+end
+
 
 -- Colour of the in-chat fatal notice. Matches what autofps used before this
 -- module existed.
@@ -138,11 +154,9 @@ function deps.load(manifest, opts)
     end
 
     if not opts.quiet then
-        print(("Loaded modules: %s"):format(
-            #report.loaded > 0 and table.concat(report.loaded, ", ") or "none"))
+        L.info("loaded modules: %s", #report.loaded > 0 and table.concat(report.loaded, ", ") or "none")
         if #report.failed > 0 then
-            print(("Failed to load modules: %s"):format(
-                table.concat(report.failed, ", ")))
+            L.error("failed to load modules: %s", table.concat(report.failed, ", "))
         end
     end
 
@@ -162,8 +176,7 @@ function deps.load(manifest, opts)
         end
     elseif #report.missing > 0 then
         -- abortOnMissing off: still say it plainly, the caller opted to carry on
-        print(("[%s] missing module(s), continuing anyway: %s")
-            :format(label, table.concat(report.missing, ", ")))
+        L.warn("missing module(s), continuing anyway: %s", table.concat(report.missing, ", "))
     end
 
     return modules, report
@@ -305,7 +318,7 @@ function deps.newInstaller(cfg)
         encodeJson = cfg.encodeJson,
         decodeJson = cfg.decodeJson,
         cmp = cfg.compareVersions or deps.compareVersions,
-        log = cfg.log or print,
+        log = cfg.log or DEFAULT_LOG,
         onProgress = cfg.onProgress or function() end,
     }, Installer)
 end
@@ -567,7 +580,7 @@ function deps.selfHeal(cfg)
     assert(cfg and cfg.label and cfg.files and cfg.baseUrl and cfg.markerDir and cfg.reload,
            'akacross.deps.selfHeal: label, files, baseUrl, markerDir and reload are required')
 
-    local log = cfg.log or print
+    local log = cfg.log or DEFAULT_LOG
     local function say(fmt, ...)
         log(('[%s] ' .. fmt):format(cfg.label, ...))
     end
@@ -773,6 +786,49 @@ local function hasher()
         hashModule = (ok and type(mod) == 'table' and mod.file) and mod or false
     end
     return hashModule or nil
+end
+
+local function hashStagedFiles(paths)
+    if #paths == 0 then return {} end
+
+    local results
+    local ok, lanes = pcall(require, 'lanes')
+    if ok then
+        local started, lane = pcall(function()
+            local generate = lanes.gen('*', {
+                package = {path = package.path, cpath = package.cpath},
+            }, function(stagedPaths)
+                local h = require('akacross.hash')
+                local hashes = {}
+                for i, path in ipairs(stagedPaths) do
+                    hashes[i] = h.file(path) or false
+                end
+                return hashes
+            end)
+            return generate(paths)
+        end)
+        if started and lane then
+            local status = lane.status
+            while status == 'pending' or status == 'running' or status == 'waiting' do
+                wait(0)
+                status = lane.status
+            end
+            if status == 'done' then
+                local received, value = pcall(function() return lane[1] end)
+                if received and type(value) == 'table' and #value == #paths then
+                    results = value
+                end
+            end
+        end
+    end
+
+    if results then return results end
+    local h = hasher()
+    results = {}
+    for i, path in ipairs(paths) do
+        results[i] = (h and h.file(path)) or false
+    end
+    return results
 end
 
 local lfsModule
@@ -1005,15 +1061,52 @@ end
     opts.readMeta(path)  meta for a lib-relative path (default: fileMeta under
                          opts.libDir)
     opts.cmp             version comparator
+    opts.owner           the mod doing the planning (sync's and planRelease's
+                         cfg.mod); see OTHER MODS' OWN FILES below
 
     fetch[i]     = {path, url, version, from, installed}
     conflicts[i] = {path, installed, constraints = {{mod, range, why}}}
+    newer[i]     = {path, installed, constraints} - kept, see NEVER BACKWARDS
+    foreign[i]   = path - another mod's own file, not planned at all
+
+    OTHER MODS' OWN FILES (0.9.0). lib/<mod>/ belongs to <mod>: its entry and
+    its modules are one set versioned by that mod's release, and only that
+    mod knows which release is actually running. Another mod reading its
+    installed manifest does not - the manifest can be older than the entry (a
+    dev build, or an entry updated by a path that did not rewrite it). That is
+    how fastmap "repaired" autobind/utils.lua 0.2.3 back to 0.2.2 from
+    autobind's b62 manifest while autobind b64 was running. So with an owner
+    set, a path under another installed mod's folder is skipped entirely -
+    no row, no fetch, no conflict - unless the owner itself requires it,
+    which is deliberate (and still subject to NEVER BACKWARDS).
+
+    NEVER BACKWARDS (0.9.0). An installed copy NEWER than every minimum it is
+    asked for is never swapped for an older one just because its own _COMPAT
+    says it dropped something. That is the file describing itself, not anybody
+    asking for an older copy, and the newer file is far more often work in
+    progress than a leftover. The row is 'newer' (kept, reported). A downgrade
+    still happens when a requirement deliberately excludes the installed
+    version - an exact pin (going back to an older release, pinOwnFiles) or a
+    maintainer's cap (`<0.9.0`) - or under a reinstall (opts.force) of a mod
+    that requires the file, the explicit "give me the published copy" button.
 ]]
 function deps.plan(manifests, opts)
     opts = opts or {}
     local cmp = opts.cmp or deps.compareVersions
     local readMeta = opts.readMeta or function(path)
         return deps.fileMeta(opts.libDir .. path:gsub('/', '\\'))
+    end
+
+    local modNames = {}
+    for _, m in ipairs(manifests) do modNames[m.mod] = true end
+    local function foreign(path, list)
+        if not opts.owner then return false end
+        local top = path:match('^([^/]+)/')
+        if not top or top == opts.owner or not modNames[top] then return false end
+        for _, c in ipairs(list) do
+            if c.mod == opts.owner then return false end
+        end
+        return true
     end
 
     local constraints, offers, paths = {}, {}, {}
@@ -1035,7 +1128,7 @@ function deps.plan(manifests, opts)
     end
     table.sort(paths)
 
-    local result = {fetch = {}, conflicts = {}, rows = {}, ok = true}
+    local result = {fetch = {}, conflicts = {}, rows = {}, newer = {}, foreign = {}, ok = true}
     for _, path in ipairs(paths) do
         local list = constraints[path]
         local function fits(meta)
@@ -1043,6 +1136,11 @@ function deps.plan(manifests, opts)
                 if not deps.satisfies(meta, c.range, cmp) then return false end
             end
             return true
+        end
+
+        if foreign(path, list) then
+            result.foreign[#result.foreign + 1] = path
+            goto continue
         end
 
         local installed = readMeta(path)
@@ -1062,7 +1160,30 @@ function deps.plan(manifests, opts)
             for _, cand in ipairs(candidates) do
                 if fits(cand) then pick = cand break end
             end
-            if pick then
+
+            -- NEVER BACKWARDS: may this pick replace a newer installed copy?
+            local backwards = pick and installed and installed.version
+                and cmp(pick.version or '0', installed.version) < 0
+            if backwards then
+                local deliberate = false
+                for _, c in ipairs(list) do
+                    local r = deps.parseRange(c.range)
+                    if (r.exact and cmp(installed.version, r.exact) ~= 0)
+                        or (r.max and cmp(installed.version, r.max) >= 0)
+                        or (opts.force and c.mod == opts.force) then
+                        deliberate = true
+                    end
+                end
+                if not deliberate then
+                    row.action = 'newer'
+                    table.insert(result.newer, {path = path, installed = installed.version, constraints = list})
+                    pick = nil
+                end
+            end
+
+            if row.action == 'newer' then
+                -- kept as it is; reported by the caller
+            elseif pick then
                 row.sha256 = pick.sha256
                 local direction = 'install'
                 if installed then
@@ -1134,6 +1255,7 @@ function deps.plan(manifests, opts)
                 end
             end
         end
+        ::continue::
     end
     return result
 end
@@ -1146,6 +1268,16 @@ function deps.describeConflict(c)
     end
     return ('lib/%s (installed %s): %s - no available copy satisfies all of them')
         :format(c.path, tostring(c.installed or 'none'), table.concat(parts, ', '))
+end
+
+--- One readable line for a 'newer' row (plan.newer[i]).
+function deps.describeNewer(n)
+    local parts = {}
+    for _, k in ipairs(n.constraints) do
+        parts[#parts + 1] = ('%s asks for %s'):format(k.mod, k.range ~= '' and k.range or 'it present')
+    end
+    return ('lib/%s %s is newer than %s and says it dropped compatibility - kept, not downgraded')
+        :format(n.path, tostring(n.installed), table.concat(parts, ', '))
 end
 
 -- ---------------------------------------------------------------------------
@@ -1173,7 +1305,7 @@ end
 ]]
 function deps.applyPlan(items, cfg, onDone)
     cfg = cfg or {}
-    local log = cfg.log or print
+    local log = cfg.log or DEFAULT_LOG
     if #items == 0 then onDone(true, 'nothing to do', 0) return end
 
     local total, arrived = #items, 0
@@ -1205,6 +1337,7 @@ function deps.applyPlan(items, cfg, onDone)
         end
         wait(250) -- settle: status 6 fires before the handle closes
 
+        local hashItems, hashPaths = {}, {}
         for _, item in ipairs(items) do
             local ok, why
             for _ = 1, 8 do
@@ -1212,14 +1345,26 @@ function deps.applyPlan(items, cfg, onDone)
                 if ok or (why ~= 'empty file' and why ~= 'unreadable') then break end
                 wait(250)
             end
-            --[[
-                THE HASH IS THE REAL CHECK. deps.validate only proves the bytes
-                are not an error page and that Lua parses them; a stale CDN copy
-                or a truncated-but-valid file passes that and fails this.
-            ]]
-            if ok and item.sha256 then
-                local h = hasher()
-                local actual = h and h.file(item.staging)
+            if not ok then
+                discard()
+                onDone(false, ('%s failed validation (%s)'):format(item.url, tostring(why)), 0)
+                return
+            end
+            if item.sha256 then
+                hashItems[#hashItems + 1] = item
+                hashPaths[#hashPaths + 1] = item.staging
+            end
+        end
+
+        -- Hashing can be CPU-heavy, especially on the pure-Lua fallback; keep
+        -- it off the game thread while preserving install decisions here.
+        local hashes = hashStagedFiles(hashPaths)
+        local hashIndex = 0
+        for _, item in ipairs(items) do
+            local ok, why = true, nil
+            if item.sha256 then
+                hashIndex = hashIndex + 1
+                local actual = hashes[hashIndex]
                 if not actual then
                     ok, why = false, 'cannot hash the download'
                 elseif actual ~= item.sha256 then
@@ -1325,7 +1470,7 @@ function deps.sync(cfg)
     if type(lua_thread) ~= 'table' or type(downloadUrlToFile) ~= 'function' then
         return false
     end
-    local log = cfg.log or print
+    local log = cfg.log or DEFAULT_LOG
     local function say(fmt, ...) log(('[%s] ' .. fmt):format(cfg.label, ...)) end
     local workDir = cfg.workDir or getWorkingDirectory()
     local libDir = workDir .. '\\lib\\'
@@ -1398,6 +1543,7 @@ function deps.sync(cfg)
 
     local plan = deps.plan(manifests, {
         libDir = libDir,
+        owner = cfg.mod,
         hashOf = function(path) return deps.fileHash(libDir .. path:gsub('/', '\\'), workDir) end,
     })
     deps.flushHashCache()
@@ -1407,6 +1553,7 @@ function deps.sync(cfg)
             say('lib/%s is modified locally (not %s as published) - left alone; Reinstall replaces it', row.path, tostring(row.version))
         end
     end
+    for _, n in ipairs(plan.newer) do say('%s', deps.describeNewer(n)) end
 
     -- Loop guard: the same URL twice in a row means the served copy did not
     -- fix it (a maintainer edit gone wrong, or a cached old file). A file that
@@ -1608,6 +1755,7 @@ function deps.planRelease(cfg)
     local libDir = workDir .. '\\lib\\'
     local plan = deps.plan(list, {
         libDir = libDir,
+        owner = cfg.mod,
         readMeta = cfg.readMeta,
         hashOf = cfg.hashOf or function(path)
             return deps.fileHash(libDir .. path:gsub('/', '\\'), workDir)

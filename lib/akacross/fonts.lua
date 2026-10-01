@@ -54,7 +54,17 @@
     draws no text instead of taking the process with it.
 ]]
 
-local M = { _VERSION = '0.1.1' }
+local M = { _VERSION = '0.1.3' }
+-- Lines go to the script's logger (akacross.log: moonloader.log for warnings
+-- and errors, logs\akacross.log for info and above); plain print without it.
+local L do
+    local ok, logM = pcall(require, 'akacross.log')
+    L = (ok and type(logM) == 'table' and logM.scope) and logM.scope('fonts') or setmetatable({}, {
+        __index = function() return function(fmt, ...)
+            print('[fonts] ' .. (select('#', ...) > 0 and tostring(fmt):format(...) or tostring(fmt)))
+        end end})
+end
+
 
 -- ---------------------------------------------------------------------------
 -- Environment
@@ -68,7 +78,7 @@ local env = {
     dir = nil,      -- the fonts directory, with its trailing separator
     list = nil,     -- function() -> array of filenames in it
     lfs = nil,      -- the lfs module, or something shaped like it
-    read = nil,     -- function(path, bytes) -> the first `bytes` of a file
+    read = nil,     -- function(path, bytes, from) -> `bytes` of a file from offset `from`
 }
 
 local function defaultDir()
@@ -118,14 +128,18 @@ local function defaultList()
 end
 
 --[[
-    The first `bytes` of a file, or nil. Binary mode, and a CAP rather than a
-    whole-file read: a `name` table is a couple of kilobytes and a .ttc is
-    thirty megabytes, so reading the file to find out how big it is would be
-    the expensive way to ask a cheap question.
+    `bytes` of a file starting at byte offset `from` (0 when omitted), or nil.
+    Binary mode, and a CAP rather than a whole-file read: a `name` table is a
+    couple of kilobytes and a .ttc is thirty megabytes, so reading the file to
+    find out how big it is would be the expensive way to ask a cheap question.
 ]]
-local function defaultRead(path, bytes)
+local function defaultRead(path, bytes, from)
     local f = io.open(path, 'rb')
     if not f then return nil end
+    if from and from > 0 then
+        local okSeek, pos = pcall(f.seek, f, 'set', from)
+        if not okSeek or pos ~= from then f:close(); return nil end
+    end
     local ok, data = pcall(f.read, f, bytes)
     f:close()
     if not ok or type(data) ~= 'string' then return nil end
@@ -269,7 +283,7 @@ function M.rescan()
     ]]
     if not next(stems) and not M._warnedEmpty then
         M._warnedEmpty = true
-        print(('[akacross.fonts] no font files found in %s - text will not draw')
+        L.warn(('no font files found in %s - text will not draw')
             :format(tostring(env.dir)))
     end
     --[[
@@ -280,7 +294,7 @@ function M.rescan()
     ]]
     if next(stems) and not anyFile and not M._warnedSymbolOnly then
         M._warnedSymbolOnly = true
-        print(('[akacross.fonts] %s holds only symbol and icon fonts - none of '
+        L.warn(('%s holds only symbol and icon fonts - none of '
                .. 'them can draw text, so no family will resolve')
             :format(tostring(env.dir)))
     end
@@ -542,11 +556,18 @@ local function familyOf(path)
     local okRange, offset, length = pcall(nameTableRange, read, path)
     if not okRange or not offset then return nil end
 
-    -- Read to the END of the name table, then index into it. One read, because
-    -- the alternative is a seek per record.
-    local okData, data = pcall(read, path, offset + length)
-    if not okData or type(data) ~= 'string' or #data < offset + 6 then return nil end
-    local tbl = data:sub(offset + 1)
+    --[[
+        The name table ALONE, seeked to. The first version read from byte 0 to
+        the end of it, which is harmless for Arial and not for a CJK font:
+        their name table sits after the glyphs, so that one read was most of
+        the file - 115 MB in one string for Source Han Sans, 335 MB across
+        one ordinary Fonts directory, all of it to throw away, in a 32-bit
+        game, on the frame a font menu opens. One read still, because the
+        alternative is a seek per record; it is just a read of the right
+        bytes.
+    ]]
+    local okData, tbl = pcall(read, path, length, offset)
+    if not okData or type(tbl) ~= 'string' or #tbl < 6 then return nil end
 
     local count, stringOffset = u16(tbl, 3), u16(tbl, 5)
     if not count or not stringOffset or count > 4096 then return nil end
@@ -609,8 +630,16 @@ local REGULAR = {regular = true, book = true, roman = true, normal = true,
                  standard = true, [''] = true}
 
 local function buildFamilies()
-    families, familySkipped = {}, 0
+    --[[
+        THE INDEX FIRST, then the list. `index()` scans on first use, and a
+        scan drops the family list - so asked in the other order, the very
+        first build emptied its own `families` and raised on the first family
+        it tried to add. hud never met it: its renderer resolves a font at
+        startup, which scans. autobind's picker is the first thing there to
+        touch this module, so its list was empty every session.
+    ]]
     local map = index()
+    families, familySkipped = {}, 0
 
     --[[
         SORTED, so the list does not depend on hash order.
@@ -699,7 +728,13 @@ function M.families()
     -- leaves a partial list behind; an empty one is the honest answer to
     -- "what can be offered safely".
     if families == nil then
-        if not pcall(buildFamilies) then families = {} end
+        local okBuild, err = pcall(buildFamilies)
+        if not okBuild then
+            families = {}
+            -- Cached until a rescan, so the one chance to say why is now. An
+            -- empty picker with nothing in the log is how the read above hid.
+            L.warn(('could not list font families: %s'):format(tostring(err)))
+        end
     end
     return families
 end
@@ -808,7 +843,7 @@ function M.resolve(family, flags)
         local warnKey = normalise(family)
         if not exact and path and not M._warnedFamily[warnKey] then
             M._warnedFamily[warnKey] = true
-            print(('[akacross.fonts] %q is not installed - using %s')
+            L.info(('%q is not installed - using %s')
                 :format(tostring(family), path:match('[^\\/]+$') or path))
         end
     end

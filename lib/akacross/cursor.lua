@@ -75,7 +75,13 @@
     pointer is where it belongs; second-guessing that just fought with them.
 ]]
 
-local M = { _VERSION = '0.2.3' }
+local M = { _VERSION = '0.2.4' }
+-- The default for this library's `log` option: the script's logger
+-- (akacross.log, level read from each line's words), or print without it.
+local DEFAULT_LOG do
+    local ok, logM = pcall(require, 'akacross.log')
+    DEFAULT_LOG = (ok and type(logM) == 'table' and logM.scope) and logM.scope('cursor').line or print
+end
 
 local imgui = require 'akacross.mimgui'
 local bit   = require 'bit'
@@ -84,7 +90,7 @@ local bit   = require 'bit'
 M.manageInput    = true  -- drive mimgui.DisableInput from the input count
 M.softwareCursor = false -- see "who draws the pointer" below
 M.debug          = false
-M.log            = print
+M.log            = DEFAULT_LOG
 
 local MAX_GUARD_FAILS = 10 -- a guard that throws this often is dropped for good
 

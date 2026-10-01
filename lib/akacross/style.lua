@@ -15,7 +15,7 @@
     factor. Fractions (alignment, alpha) are unitless and stay as-is.
 ]]
 
-local M = { _VERSION = '0.10.1' }
+local M = { _VERSION = '0.10.2' }
 
 local imgui = require('akacross.mimgui')
 local scaleM = require('akacross.scale')
@@ -689,11 +689,12 @@ function M.tabBodySize(minDesign)
 end
 
 -- Native tab bar whose entries own child bodies. `bodySize` may be an ImVec2
--- or a function evaluated only for the visible tab.
+-- or a function evaluated only for the visible tab. Optional tab.flags pass
+-- through to BeginTabItem, including one-frame SetSelected requests.
 function M.tabBodies(id, childPrefix, list, bodySize)
     if not imgui.BeginTabBar(id) then return end
     for _, tab in ipairs(list) do
-        if imgui.BeginTabItem(tab.label or tab.title or '?') then
+        if imgui.BeginTabItem(tab.label or tab.title or '?', nil, tab.flags or 0) then
             local size = type(bodySize) == 'function' and bodySize(tab) or bodySize
             if imgui.BeginChild(childPrefix .. tostring(tab.id or tab.label), size, false) then
                 tab.draw()

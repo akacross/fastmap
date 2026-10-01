@@ -67,7 +67,7 @@
     a game, so a caller normally passes nothing; the tests pass fakes.
 ]]
 
-local M = { _VERSION = '0.4.0' }
+local M = { _VERSION = '0.4.1' }
 
 -- ---------------------------------------------------------------------------
 -- Natives
@@ -342,7 +342,17 @@ function M.measure(font, text)
     return (ok and tonumber(len)) or 0
 end
 
---- Line height for a font, memoized per handle for the life of that handle.
+--[[
+    Line height for a font, memoized per handle for the life of that handle.
+
+    A ZERO IS NOT CACHED. On at least one Wine/MoonLoader build
+    renderGetFontDrawHeight answers 0 outside the present path (see
+    draw_imgui's "WHAT DOES NOT WORK YET"), and autobind creates its element
+    fonts from startup init. Caching that 0 left every element a zero-height
+    drag box for the life of the font, so none of them could be grabbed. Not
+    caching it means the next ask - from a context that answers - gets the real
+    height. Asking only reads an existing font; it never creates one.
+]]
 function M.height(font)
     if font == nil then return 0 end
     local h = heights[font]
@@ -350,7 +360,7 @@ function M.height(font)
     if not natives.textHeight then return 0 end
     local ok, v = pcall(natives.textHeight, font)
     h = (ok and tonumber(v)) or 0
-    heights[font] = h
+    if h > 0 then heights[font] = h end
     return h
 end
 

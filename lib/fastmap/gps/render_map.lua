@@ -3,8 +3,8 @@
     optionally, onto the road ahead in 3D.
 
     Named render_map rather than the spec's render_radar because the stock GTA
-    radar is deliberately not a target here. Enabling FastMap calls
-    displayRadar(false), which stops CHud::DrawRadar, which stops
+    radar is deliberately not a target here. Enabling FastMap stubs out
+    CHud::DrawRadar (fastmap.radar.hideGameRadar), which stops
     CRadar::DrawMap - and DrawMap is the only writer of vec2DRadarOrigin and
     m_radarRange, so both statics freeze at whatever they held at login. Any
     layer built on CRadar::TransformRealWorldPointToRadarSpace would be drawing
@@ -28,7 +28,7 @@
 local ffi = require('ffi')
 local imgui = require('akacross.mimgui')
 
-local M = { _VERSION = '0.1.1' }
+local M = { _VERSION = '0.1.2' }
 
 local sin, cos, sqrt, floor, min, max = math.sin, math.cos, math.sqrt, math.floor, math.min, math.max
 

@@ -33,7 +33,7 @@
     merges the TTF into its own atlas; this module only reports what is needed
     and whether it is there.
 ]]
-local M = { _VERSION = '0.3.1' }
+local M = { _VERSION = '0.3.2' }
 
 local imgui = require('akacross.mimgui')
 local ffi = require('ffi')
@@ -248,7 +248,20 @@ function M.fontCombo(id, current, width)
     ]]
     if imgui.BeginCombo(id, current ~= '' and current or '<none>') then
         local buf = filterBuf(id)
-        imgui.PushItemWidth(imgui.GetWindowWidth() - 16)
+        --[[
+            -1 IS "FILL WHAT IS LEFT", AND IT IS THE ONLY WIDTH THAT HOLDS STILL.
+
+            The combo popup sizes itself to its contents, so a child whose
+            width is derived from the popup's own width is a feedback loop.
+            `GetWindowWidth() - 16` subtracted the padding and forgot the
+            scrollbar: once the list is long enough to scroll, the box came
+            out a scrollbar wider than the space it had, the popup grew to
+            fit it, and the next frame asked for more - 6px a frame until it
+            hit the edge of the screen. -1 is measured against the content
+            region, which already excludes both, so it fills the popup and
+            never pushes on it.
+        ]]
+        imgui.PushItemWidth(-1)
         if imgui.InputText(id .. 'flt', buf, FILTER_LEN,
                            imgui.InputTextFlags.EnterReturnsTrue) then
             -- Enter commits the typed text AS TYPED. This is the escape hatch

@@ -28,7 +28,7 @@
     a future bundle that restores one wins over this file.
 ]]
 
-local M = { _VERSION = '0.2.0' }
+local M = { _VERSION = '0.3.0' }
 
 -- 1.72 name -> 1.92.8 name. Pure renames: same arguments, same returns.
 local OVERLOADS = {
@@ -138,7 +138,7 @@ local function strokeMethods(imgui)
 end
 
 -- The bundle probes tex[0] in pcall even for ordinary void*/uint64 handles.
--- On the minimap that throws once per tile/icon, every frame. Recognize the
+-- On Image that throws twice per visible skin, every frame. Recognize the
 -- supported reference shapes by type, and use one scratch value for raw IDs.
 -- C receives ImTextureRef by value; neither it nor the draw command retains
 -- this scratch address. Actual atlas references retain their _TexData pointer.
@@ -155,7 +155,9 @@ local function textureMethods(imgui)
     local refPtr, refArray = ffi.typeof('ImTextureRef*'), ffi.typeof('ImTextureRef[1]')
     local textureID, intptr = ffi.typeof('ImTextureID'), ffi.typeof('intptr_t')
     local scratch = ffi.new(refType)
+    local lastID -- one raw handle, not an unbounded cache of released textures
     local function texture(value)
+        if value == lastID then return scratch end
         -- LuaJIT's istype(struct, pointer) also returns true, so pointers
         -- must be unwrapped before the by-value struct check.
         if ffi.istype(refPtr, value) or ffi.istype(refArray, value) then return value[0] end
@@ -168,6 +170,7 @@ local function textureMethods(imgui)
         else
             scratch._TexID = ffi.cast(textureID, ffi.cast(intptr, value))
         end
+        lastID = value
         return scratch
     end
     local uv00, uv10 = imgui.ImVec2(0, 0), imgui.ImVec2(1, 0)
@@ -178,6 +181,33 @@ local function textureMethods(imgui)
     function methods:AddImageQuad(id, a, b, c, d, uvA, uvB, uvC, uvD, col)
         return quad(self, texture(id), a, b, c, d,
             uvA or uv00, uvB or uv10, uvC or uv11, uvD or uv01, col or 4294967295)
+    end
+
+    -- Image widgets previously still went through the bundle's _coerce_tex:
+    -- two caught indexing errors, closures, casts and a new ref per Image.
+    -- Call the by-value C ABI directly, just like the draw-list adapters.
+    local hasWidget, imageWithBg = pcall(function() return imgui.lib.igImageWithBg end)
+    if hasWidget and imageWithBg then
+        local white, clear = imgui.ImVec4(1, 1, 1, 1), imgui.ImVec4(0, 0, 0, 0)
+        local lib = imgui.lib
+        function imgui.ImageWithBg(id, size, uvA, uvB, bg, tint)
+            return imageWithBg(texture(id), size, uvA or uv00, uvB or uv11, bg or clear, tint or white)
+        end
+        function imgui.Image(id, size, uvA, uvB, tint, border)
+            -- Preserve the 1.72 tint/border signature. The generated 1.92
+            -- Image takes four arguments and silently discards both colors.
+            -- Omitted border keeps the bundle's style-controlled border.
+            -- Explicit legacy borders use Dear ImGui's obsolete overload.
+            if border == nil then
+                return imageWithBg(texture(id), size, uvA or uv00, uvB or uv11, clear, tint or white)
+            end
+            local borderSize = border.w > 0 and math.max(1, imgui.GetStyle().ImageBorderSize) or 0
+            lib.igPushStyleVar_Float(lib.ImGuiStyleVar_ImageBorderSize, borderSize)
+            lib.igPushStyleColor_Vec4(lib.ImGuiCol_Border, border)
+            imageWithBg(texture(id), size, uvA or uv00, uvB or uv11, clear, tint or white)
+            lib.igPopStyleColor(1)
+            lib.igPopStyleVar(1)
+        end
     end
     methods._akacrossTexture72 = true
 end

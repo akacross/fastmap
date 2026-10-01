@@ -71,7 +71,13 @@
 ]]
 
 local window = {}
-window._VERSION = '0.5.3'
+window._VERSION = '0.7.0'
+-- The default for this library's `log` option: the script's logger
+-- (akacross.log, level read from each line's words), or print without it.
+local DEFAULT_LOG do
+    local ok, logM = pcall(require, 'akacross.log')
+    DEFAULT_LOG = (ok and type(logM) == 'table' and logM.scope) and logM.scope('ui').line or print
+end
 
 local imgui = require('akacross.mimgui')
 local bit = require('bit')
@@ -354,7 +360,7 @@ function window.new(cfg)
     local self = setmetatable({
         screenRes = cfg.screenRes,
         mousePos = cfg.mousePos,
-        log = cfg.log or print,
+        log = cfg.log or DEFAULT_LOG,
         onError = cfg.onError,
         onTitleBar = cfg.onTitleBar,
         order = {},
@@ -573,6 +579,47 @@ end
     one of this script's windows takes focus, so among equal layers the one you
     last grabbed draws last. That is what brings another mod's menu forward.
 ]]
+--[[
+    CONTENT THAT IS NOT A REGISTERED WINDOW.
+
+    The compositor hands the host nothing when no registered window is
+    visible, and a frame that is not handed over is not drawn at all. That
+    was right while windows were all a script drew - but a toast raised with
+    every menu closed, or autobind's on-screen text editor, is drawn into the
+    same ImGui frame and was thrown away with it.
+
+    So the frame also counts:
+    - akacross.notifications, when this Lua state has loaded it. Read from
+      package.loaded rather than required: a registry must not pull the
+      notifications runtime into a mod that does not use it.
+    - anything added with addContent(fn): fn() returns the layer its content
+      needs this frame, or nil when there is none.
+
+    Per Lua state, like `closers`.
+]]
+local contents = {}
+function window.addContent(fn)
+    assert(type(fn) == 'function', 'akacross.window.addContent: expected a function')
+    contents[#contents + 1] = fn
+end
+
+local function extraLayer()
+    local top
+    local toasts = package.loaded['akacross.notifications']
+    if type(toasts) == 'table' and type(toasts.HasActiveNotifications) == 'function' then
+        local ok, active = pcall(toasts.HasActiveNotifications)
+        if ok and active then
+            local okModal, modal = pcall(toasts.HasActiveModals)
+            top = (okModal and modal) and window.LAYER_WINDOW or window.LAYER_OVERLAY
+        end
+    end
+    for i = 1, #contents do
+        local ok, l = pcall(contents[i])
+        if ok and type(l) == 'number' and (top == nil or l > top) then top = l end
+    end
+    return top
+end
+
 function Registry:_presentLayer()
     local top, any = nil, false
     for _, name in ipairs(self.drawOrder) do
@@ -581,6 +628,11 @@ function Registry:_presentLayer()
             local l = self:layerOf(self.entries[name])
             if top == nil or l > top then top = l end
         end
+    end
+    local extra = extraLayer()
+    if extra then
+        any = true
+        if top == nil or extra > top then top = extra end
     end
     return top, any
 end
@@ -1132,7 +1184,83 @@ function Registry:render()
     -- could otherwise close. The window was already submitted this frame; its
     -- open bool takes effect immediately for ownership and on the next draw.
     local escapeClosed = window.escapeTick()
+    window.publishTextInput()
     return drawn, escapeClosed
+end
+
+--[[
+    Is an ImGui text field focused in ANY script?
+
+    A hotkey on a letter must stand down while someone is typing, and the
+    field may belong to another mod: every script has its own ImGui context,
+    so io.WantTextInput here only ever sees this script's. mimgui does swallow
+    the keystroke for the field's owner, but whether a script loaded BEFORE it
+    sees the key first depends on load order, so that is not a guarantee.
+
+    So every script drawing through this registry publishes "a field of mine
+    was focused at tick T" into a process-wide environment variable, once per
+    frame while it is true, and a hotkey asks whether any script published
+    within the last few frames. The environment block is shared by every Lua
+    state in the process, needs no host script, and a crashed publisher simply
+    ages out. Where kernel32 is not there (moondev on Linux) it degrades to
+    this script's own context.
+]]
+local TEXT_INPUT_VAR = 'AKACROSS_TEXT_INPUT_TICK'
+local TEXT_INPUT_MAX_AGE_MS = 250
+local k32   -- ffi.C with the three calls declared, or false when unavailable
+local tickBuf
+
+local function kernel32()
+    if k32 == nil then
+        k32 = false
+        local okFfi, ffi = pcall(require, 'ffi')
+        if okFfi and ffi.os == 'Windows' then
+            -- One pcall per declaration: another module of this script may
+            -- have declared any of them already, which is fine.
+            pcall(ffi.cdef, 'int __stdcall SetEnvironmentVariableA(const char *name, const char *value);')
+            pcall(ffi.cdef, 'unsigned long __stdcall GetEnvironmentVariableA(const char *name, char *buf, unsigned long size);')
+            pcall(ffi.cdef, 'unsigned long __stdcall GetTickCount(void);')
+            local ok = pcall(function()
+                return ffi.C.SetEnvironmentVariableA and ffi.C.GetEnvironmentVariableA and ffi.C.GetTickCount
+            end)
+            if ok then
+                k32 = ffi.C
+                tickBuf = ffi.new('char[16]')
+            end
+        end
+    end
+    return k32 or nil
+end
+
+local function ownTextInput()
+    local ok, io = pcall(imgui.GetIO)
+    return ok and io ~= nil and io.WantTextInput == true
+end
+
+--- Called by render() once per frame. Writes only while a field is focused.
+function window.publishTextInput()
+    if not ownTextInput() then return end
+    local c = kernel32()
+    if c then c.SetEnvironmentVariableA(TEXT_INPUT_VAR, tostring(tonumber(c.GetTickCount()))) end
+end
+
+--- True while any script's ImGui text field has focus (see above). Cheap
+--- enough for a keypress; do not poll it every frame for no reason.
+function window.textInputActive()
+    local ok, active = pcall(function()
+        local c = kernel32()
+        if not c then
+            return ownTextInput()
+        end
+        local n = tonumber(c.GetEnvironmentVariableA(TEXT_INPUT_VAR, tickBuf, 16))
+        if n == 0 or n >= 16 then return false end
+        local t = tonumber(require('ffi').string(tickBuf, n))
+        if not t then return false end
+        -- GetTickCount wraps at 2^32 ms (49.7 days); age modulo that.
+        local age = (tonumber(c.GetTickCount()) - t) % 4294967296
+        return age < TEXT_INPUT_MAX_AGE_MS
+    end)
+    return not ok or active == true
 end
 
 --[[

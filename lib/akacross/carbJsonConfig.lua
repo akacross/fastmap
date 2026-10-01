@@ -64,7 +64,17 @@ local carboneum = {}
     It also refuses to SAVE a table whose load reported problems, so a partial
     read cannot overwrite good settings with defaults on the next save.
 ]]
-carboneum._VERSION = '0.1.0'
+carboneum._VERSION = '0.1.1'
+-- Lines go to the script's logger (akacross.log: moonloader.log for warnings
+-- and errors, logs\akacross.log for info and above); plain print without it.
+local L do
+    local ok, logM = pcall(require, 'akacross.log')
+    L = (ok and type(logM) == 'table' and logM.scope) and logM.scope('config') or setmetatable({}, {
+        __index = function() return function(fmt, ...)
+            print('[config] ' .. (select('#', ...) > 0 and tostring(fmt):format(...) or tostring(fmt)))
+        end end})
+end
+
 -- A partial/failed load must never be persisted over the original settings.
 local failedLoads = setmetatable({}, {__mode = "k"})
 local ffi = require("ffi")
@@ -245,7 +255,7 @@ local function preptable2json(orig, copies, isKey)
 	    
 	    	if typeof:find("struct") then
 				if typeof:match("(struct %d%d%d%d)") then
-					print("CarboneumJsonConfig: Saved unnamed cdata struct as bytes: "..typeof)
+					L.warn('saved unnamed cdata struct as bytes: %s', tostring(typeof))
 					saveAsBytes()
 				else
 					local tbl = cdataparser(orig)
@@ -262,7 +272,7 @@ local function preptable2json(orig, copies, isKey)
 						copy[3][i+1] = orig[i]
 					end
 	    		else
-					print("CarboneumJsonConfig: Skipped weird cdata value: "..typeof)
+					L.warn('skipped weird cdata value: %s', tostring(typeof))
 	    		end
 	    	end
 
@@ -271,7 +281,7 @@ local function preptable2json(orig, copies, isKey)
 	    	
 	    elseif orig_type == 'userdata' or orig_type == "thread" or orig_type == "function" then
 	    	-- skip that shit
-			print("CarboneumJsonConfig(save): Skipped unsavable variable type: "..orig_type)
+			L.warn('save skipped an unsavable variable type: %s', tostring(orig_type))
 	    else
 			copy = isKey and orig or {orig_type, orig}
 	    end
@@ -311,7 +321,7 @@ function carboneum.load(path, table, original)
 	local hadIssue = false
 	local function reportLoadIssue(message)
 		hadIssue = true
-		print(message)
+		L.warn('%s', tostring(message))
 	end
 	local jsonTable = json.decode(filestr)
 	

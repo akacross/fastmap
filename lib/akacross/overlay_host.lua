@@ -1,9 +1,9 @@
 -- Loaded once by MoonLoader import(), not by require(). Each producer imports
 -- this same script, whose EXPORTS functions execute in the owning Lua state.
 script_name('akacross.overlay_host')
-script_version('0.2.4')
+script_version('0.4.1')
 script_properties('work-in-pause')
-local _VERSION = '0.2.4'
+local _VERSION = '0.4.1'
 local imgui = require('akacross.mimgui')
 local bit = require('bit')
 local ffi = require('ffi')
@@ -11,6 +11,7 @@ local native = require('akacross.draw')
 local im = require('akacross.draw_imgui')
 local queue = require('akacross.overlay_queue').new()
 local windows = require('akacross.overlay_windows').new()
+local toasts = require('akacross.overlay_toasts').new()
 -- ONE number space and ONE override table for text and windows, so
 -- /overlaylayer and the saved config reach both without knowing which is
 -- which. queue.priorities is the table; windows just points at it.
@@ -18,8 +19,19 @@ windows.priorities = queue.priorities
 local painter = require('akacross.overlay_painter').new(native, im, imgui)
 local memory = require('memory')
 local stopped, prepared = false, {}
+-- stream ("<owner>:<name>") -> {tag -> width drawn}, from the last prepare
+local measuredWidths = {}
 local configPath = getWorkingDirectory() .. '\\config\\akacross\\overlay_layers.json'
-local function log(err) print('[overlays] ' .. tostring(err)) end
+-- This script's own logger (it is a separate Lua state from every mod), so
+-- its failures reach logs\akacross.log like theirs; print without the module.
+local hostLog do
+    local ok, logM = pcall(require, 'akacross.log')
+    hostLog = (ok and type(logM) == 'table' and logM.setup) and logM.setup{name = 'overlay_host'} or nil
+end
+local function log(err)
+    -- every call is a failure path (a caught error), whatever its words say
+    if hostLog then hostLog.error('%s', tostring(err)) else print('[overlays] ' .. tostring(err)) end
+end
 local function live(id, path)
     local s = script.get(id)
     return s ~= nil and s.path == path
@@ -170,6 +182,37 @@ function EXPORTS.coveredAt(id, path, x, y)
     return result
 end
 
+--[[
+    One toast stack for every mod. Each mod's akacross.notifications reports
+    its toasts' heights once a frame and gets back each toast's distance from
+    the corner, so two mods toasting at once share the stack instead of
+    drawing over each other. See akacross.overlay_toasts.
+]]
+function EXPORTS.toasts(id, path, corner, report)
+    if stopped or not live(id, path) then return nil end
+    local ok, result = pcall(function()
+        return toasts:report(id, path, currentFrame(), corner, report, live)
+    end)
+    if not ok then log(result); return nil end
+    return result
+end
+
+--[[
+    What a producer's tagged text really measured when it was drawn, as
+    "tag:width,...". The producer measured it with its own renderer; in a
+    mixed frame this host drew it with ImGui, whose glyph widths differ, and
+    drag boxes and screen-edge clamps have to use what is on screen. See
+    overlay_painter. One frame behind, like everything else here.
+]]
+function EXPORTS.widths(id, path, stream)
+    if stopped or not live(id, path) then return '' end
+    local w = measuredWidths[id .. ':' .. tostring(stream)]
+    if not w then return '' end
+    local out = {}
+    for tag, width in pairs(w) do out[#out + 1] = ('%s:%.1f'):format(tag, width) end
+    return table.concat(out, ',')
+end
+
 local function paintForeign()
     local list = {}
     for id, f in pairs(frames) do
@@ -209,9 +252,10 @@ local subscription = imgui.OnFrame(function() return not stopped end, function()
         (sampIsScoreboardOpen() or sampGetChatDisplayMode() == 0 or isKeyDown(0x79))) then
         commands = {}
     end
-    local ok, result = pcall(function() return painter:prepare(commands) end)
+    local ok, result, widths = pcall(function() return painter:prepare(commands) end)
     prepared = ok and result or {}
     if not ok then log(result) end
+    measuredWidths = ok and widths or measuredWidths
 end, function()
     local ok, err = pcall(function() painter:paint(prepared) end)
     if not ok then log(err) end
@@ -321,6 +365,7 @@ end
 function onScriptTerminate(scr, quitGame)
     queue:remove(scr.id)
     windows:remove(scr.id)
+    toasts:remove(scr.id)
     frames[scr.id] = nil
     seqOf[scr.id] = nil
     paintedLayer[scr.id] = nil

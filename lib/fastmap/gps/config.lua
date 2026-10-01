@@ -19,7 +19,7 @@
 local imgui = require('akacross.mimgui')
 local new = imgui.new
 
-local M = { _VERSION = '0.1.1' }
+local M = { _VERSION = '0.1.2' }
 
 -- Bumped whenever a field changes meaning (not when one is merely added).
 -- M.migrate rewrites an older on-disk config to the current meaning.
@@ -206,7 +206,7 @@ function M.build()
         -- ---- rendering ------------------------------------------------
         -- The route draws onto autobind's own map windows only. The stock GTA
         -- radar is deliberately not a target: enabling FastMap switches the
-        -- game radar off (displayRadar in the entry), which also freezes
+        -- game radar off (fastmap.radar stubs CHud::DrawRadar), which also freezes
         -- CRadar::vec2DRadarOrigin and m_radarRange - see the "two radar
         -- statics are a trap" section of docs/RADAR_MEMORY.md. MiniMap is the
         -- radar stand-in here and FastMap the pause-map stand-in, which is the

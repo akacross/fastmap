@@ -91,11 +91,17 @@ structs through an out-parameter; the newer binding returns them by value, so
 the plain name already behaves the way the old `_nonUDT2` one did. Both are
 therefore plain aliases.
 
-`compat72.lua` never overwrites a name the bundle already defines, so a future
-bundle that restores one wins. `mimgui_compat72_test.lua` checks that every
+Name aliases in `compat72.lua` never overwrite a name the bundle already
+defines. Stroke and image adapters intentionally replace wrappers with
+corrected argument handling. `mimgui_compat72_test.lua` checks that every
 bridged name was really in 1.72, really exists in 1.92.8 under the mapped
 name, and that **no** 1.72 name is left unbridged - a typo in either column
 would otherwise only surface as a nil call in game.
+
+The image adapters also remove per-call exception probes and temporary
+texture references from `Image`/`ImageWithBg`, and preserve legacy image
+tints. See [the skin performance investigation](../../../docs/MIMGUI_SKIN_PERFORMANCE.md)
+for native measurements, migration notes and in-game profiling commands.
 
 ## carbJsonConfig
 

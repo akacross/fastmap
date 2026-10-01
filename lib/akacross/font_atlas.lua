@@ -1,5 +1,11 @@
 -- Shared failure handling for rebuilding an mimgui font atlas on the render thread.
-local M = { _VERSION = '0.2.0' }
+local M = { _VERSION = '0.2.1' }
+-- The default for this library's `log` option: the script's logger
+-- (akacross.log, level read from each line's words), or print without it.
+local DEFAULT_LOG do
+    local ok, logM = pcall(require, 'akacross.log')
+    DEFAULT_LOG = (ok and type(logM) == 'table' and logM.scope) and logM.scope('fonts').line or print
+end
 local Atlas = {}
 Atlas.__index = Atlas
 
@@ -13,7 +19,7 @@ function M.new(opts)
         scale = opts.scale,
         build = opts.build,
         ready = opts.ready or function() return true end,
-        log = opts.log or print,
+        log = opts.log or DEFAULT_LOG,
         label = opts.label or 'UI',
         baked = nil,
         disabled = false,

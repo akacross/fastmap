@@ -1,5 +1,15 @@
 -- UI-free keybind runtime shared by scripts that must work without mimgui.
-local M = { _VERSION = '0.1.0' }
+local M = { _VERSION = '0.1.1' }
+-- Lines go to the script's logger (akacross.log: moonloader.log for warnings
+-- and errors, logs\akacross.log for info and above); plain print without it.
+local L do
+    local ok, logM = pcall(require, 'akacross.log')
+    L = (ok and type(logM) == 'table' and logM.scope) and logM.scope('hotkeys') or setmetatable({}, {
+        __index = function() return function(fmt, ...)
+            print('[hotkeys] ' .. (select('#', ...) > 0 and tostring(fmt):format(...) or tostring(fmt)))
+        end end})
+end
+
 
 local PRESS_GLOBALS = {
     KeyDown = 'isKeyDown',
@@ -76,7 +86,7 @@ function M.poller(binds, actions, opts)
         return M.match(bind)
     end
     local report = opts.report or function(name, err)
-        print(('[hotkeys] %s: %s'):format(name, tostring(err)))
+        L.error('%s: %s', name, tostring(err))
     end
 
     return function()
