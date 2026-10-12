@@ -29,10 +29,29 @@
     as the console plus info, each with the time, the script and the area, so
     what a mod did can be read back after the game is closed. Every script
     using this module appends to the one file; each line names its script.
-    It is opened when the saved levels load, rotated to akacross.old.log at
-    that moment when it has grown past ROTATE_AT, and flushed per line (the
-    Windows C runtime has no real line buffering, and a crash must not take
-    the last lines with it).
+    It is flushed per line (the Windows C runtime has no real line buffering,
+    and a crash must not take the last lines with it).
+
+    ONE GAME SESSION PER FILE (0.3.0). 0.2 kept appending across sessions and
+    only rotated past 1 MB at startup, so the file mixed many sessions under
+    a "started" header per script. Now logs/akacross.log is this session
+    only: the first script to open it in a new session moves the last one to
+    logs/akacross/<start time>.log and writes one header, and the newest
+    KEEP_SESSIONS of those are kept. Each script adds a START line with its
+    version (a reload shows as a second one). Past SESSION_MAX in one session
+    the file takes only warnings and errors, and past twice that nothing, so
+    a runaway trace level cannot fill the disk.
+
+    The scripts each run in their own Lua state, so "this session" has to be
+    something every state works out alike: os.time() - os.clock(). The
+    Windows C runtime's clock() is wall time since it started, and
+    lua51.dll is loaded once per game, so that is the game's start time in
+    every script and across reloads (to within a second; SESSION_SLACK).
+
+    Lines are made readable on the way in: text from SA-MP is CP1251, so
+    bytes that are not UTF-8 are converted (they showed as `?` boxes), other
+    control characters are dropped, and a multi-line message (a traceback)
+    has its later lines indented under the first.
 
     An area is the part of the mod a message comes from ('capture', 'vest').
     Turning one on shows its debug lines without raising the level for
@@ -71,7 +90,7 @@
     PURE LUA. No natives: the sinks are injected, so tests drive it with fakes.
 ]]
 
-local M = { _VERSION = '0.2.1' }
+local M = { _VERSION = '0.3.0' }  -- 0.3.0: one file per game session, earlier ones in logs\akacross\; script names off MoonLoader's userdata; CP1251 lines made UTF-8; aligned columns. 0.2.2: setup{formerly =} carries a renamed script's saved level over
 
 -- ---------------------------------------------------------------------------
 -- Levels
@@ -165,12 +184,88 @@ local function stripTags(s)
 end
 
 -- ---------------------------------------------------------------------------
+-- Text for the file: UTF-8, no stray control characters
+-- ---------------------------------------------------------------------------
+local function utf8char(cp)
+    if cp < 0x80 then return string.char(cp) end
+    if cp < 0x800 then return string.char(0xC0 + math.floor(cp / 64), 0x80 + cp % 64) end
+    return string.char(0xE0 + math.floor(cp / 4096), 0x80 + math.floor(cp / 64) % 64, 0x80 + cp % 64)
+end
+
+-- CP1251 0x80-0xBF; 0xC0-0xFF is U+0410-U+044F in order. 0x98 is unassigned.
+local CP1251 = {}
+do
+    local high = {
+        0x0402, 0x0403, 0x201A, 0x0453, 0x201E, 0x2026, 0x2020, 0x2021,
+        0x20AC, 0x2030, 0x0409, 0x2039, 0x040A, 0x040C, 0x040B, 0x040F,
+        0x0452, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+        0xFFFD, 0x2122, 0x0459, 0x203A, 0x045A, 0x045C, 0x045B, 0x045F,
+        0x00A0, 0x040E, 0x045E, 0x0408, 0x00A4, 0x0490, 0x00A6, 0x00A7,
+        0x0401, 0x00A9, 0x0404, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x0407,
+        0x00B0, 0x00B1, 0x0406, 0x0456, 0x0491, 0x00B5, 0x00B6, 0x00B7,
+        0x0451, 0x2116, 0x0454, 0x00BB, 0x0458, 0x0405, 0x0455, 0x0457,
+    }
+    for i, cp in ipairs(high) do CP1251[0x7F + i] = utf8char(cp) end
+    for b = 0xC0, 0xFF do CP1251[b] = utf8char(0x0410 + b - 0xC0) end
+end
+
+--[[
+    The file is UTF-8, but a line is often built from SA-MP's text, which is
+    CP1251 (a server name padded with 0xA0 showed as a row of `?` boxes).
+    Walked a sequence at a time, not judged whole, because one line can be
+    both: a mod's own UTF-8 wording around a name from the server. A valid
+    UTF-8 sequence is kept; any other high byte is read as CP1251.
+]]
+local function toUtf8(s)
+    if not s:find('[\128-\255]') then return s end
+    local out, i, n, run = {}, 1, #s, 1
+    while i <= n do
+        local c = s:byte(i)
+        if c < 0x80 then
+            i = i + 1
+        else
+            local len = (c >= 0xC2 and c < 0xE0) and 2 or (c >= 0xE0 and c < 0xF0) and 3
+                     or (c >= 0xF0 and c < 0xF5) and 4 or 0
+            local valid = len > 0 and i + len - 1 <= n
+            for j = i + 1, valid and (i + len - 1) or 0 do
+                local b = s:byte(j)
+                if b < 0x80 or b > 0xBF then valid = false; break end
+            end
+            if valid then
+                i = i + len
+            else
+                out[#out + 1] = s:sub(run, i - 1)
+                out[#out + 1] = CP1251[c]
+                i = i + 1
+                run = i
+            end
+        end
+    end
+    out[#out + 1] = s:sub(run)
+    return table.concat(out)
+end
+
+--- A message as the file keeps it: UTF-8, newlines as \n (no trailing
+--- ones), every other control character but tab dropped.
+function M.clean(s)
+    s = toUtf8(tostring(s))
+    if s:find('%c') then
+        s = s:gsub('\r\n?', '\n'):gsub('[%z\1-\8\11-\31\127]', ''):gsub('%s+$', '')
+    end
+    return s
+end
+
+-- ---------------------------------------------------------------------------
 -- Logger
 -- ---------------------------------------------------------------------------
 local BUFFER_MAX = 200
 local REPEAT_KEYS_MAX = 256
-local ROTATE_AT = 1024 * 1024
 M.FILE_NAME = 'akacross.log'
+M.KEEP_SESSIONS = 30               -- earlier sessions kept in logs\akacross\
+M.SESSION_MAX = 8 * 1024 * 1024    -- warnings and errors only past this; nothing past twice it
+local SESSION_SLACK = 3            -- seconds two scripts' idea of the start may differ by
+local SIZE_CHECK_EVERY = 64        -- lines a logger writes between looks at the file's size
+local NAME_WIDTH = 12              -- the script column; longer names push the line over
 
 --[[
     MoonLoader's natives, looked up as ordinary globals and not with
@@ -193,16 +288,153 @@ function M.defaultFilePath()
     return dir .. '\\logs\\' .. M.FILE_NAME
 end
 
--- Session headers already written by this Lua state, by path: the fallback
--- logger and the shared one can both open the file in one script.
-local headed = {}
+-- By path, for this Lua state (this script): the file checked to be this
+-- session's, and the START line written. The fallback logger and the shared
+-- one can both open the file in one script; each happens once.
+local sessionChecked, announced = {}, {}
 
-local function scriptName()
+-- A field of thisScript(). In MoonLoader that is a userdata (LuaScript), not
+-- a table, so it is indexed under pcall rather than type-checked: 0.2 took
+-- it for a table and every line written before setup() was signed `?`.
+local function scriptField(key)
     local ts = native('thisScript')
     if type(ts) ~= 'function' then return nil end
-    local ok, scr = pcall(ts)
-    return ok and type(scr) == 'table' and scr.name or nil
+    local ok, v = pcall(function() return ts()[key] end)
+    if ok and type(v) == 'string' and v ~= '' then return v end
+    return nil
 end
+
+local function scriptName() return scriptField('name') end
+
+-- ---------------------------------------------------------------------------
+-- The session: this game's file, and the earlier ones in logs\akacross\
+-- ---------------------------------------------------------------------------
+--- When this game started, the same in every script's Lua state: see ONE
+--- GAME SESSION PER FILE above.
+function M.sessionId()
+    return math.floor(os.time() - os.clock())
+end
+
+-- exists, first line ('' for an empty file)
+local function readFirst(open, path)
+    local f = open(path, 'rb')
+    if not f then return false end
+    local ok, line = pcall(f.read, f, '*l')
+    pcall(f.close, f)
+    return true, ok and line or ''
+end
+
+-- "2026-10-08 22:30:23" anywhere in a header (0.2's or this one's) as
+-- "2026-10-08_22-30-23", the name its session is kept under.
+local function stampOf(line)
+    local y, mo, d, h, mi, s = tostring(line or ''):match('(%d%d%d%d)%-(%d%d)%-(%d%d)[ _T](%d%d)[:%-](%d%d)[:%-](%d%d)')
+    if y then return ('%s-%s-%s_%s-%s-%s'):format(y, mo, d, h, mi, s) end
+end
+local STAMPED = '^%d%d%d%d%-%d%d%-%d%d_%d%d%-%d%d%-%d%d.*%.log$'
+
+-- Moved aside whole. Windows will not rename a file another handle has open
+-- (a script still on 0.2 of this module, mid-update), so a failed rename is
+-- a copy instead and the caller starts the original over.
+local function moveAside(fs, open, from, to)
+    if fs.rename(from, to) then return true end
+    local src = open(from, 'rb')
+    if not src then return false end
+    local ok, data = pcall(src.read, src, '*a')
+    pcall(src.close, src)
+    if not ok or not data then return false end
+    local dst = open(to, 'wb')
+    if not dst then return false end
+    local wrote = pcall(dst.write, dst, data)
+    pcall(dst.close, dst)
+    return wrote
+end
+
+local function freeName(open, dir, sep, stamp)
+    local target, n = dir .. sep .. stamp .. '.log', 1
+    while true do
+        local f = open(target, 'rb')
+        if not f then return target end
+        pcall(f.close, f)
+        n = n + 1
+        target = ('%s%s%s_%d.log'):format(dir, sep, stamp, n)
+    end
+end
+
+local function prune(fs, dir, sep, keep)
+    local names = {}
+    for _, name in ipairs(fs.list(dir) or {}) do
+        if name:match(STAMPED) then names[#names + 1] = name end
+    end
+    table.sort(names)   -- the stamp sorts by time
+    for i = 1, #names - keep do fs.remove(dir .. sep .. names[i]) end
+end
+
+local function header(id)
+    -- the legend lines up with fileLine's columns
+    return ('==== akacross log - game session started %s (session %d) ====\r\n'
+        .. 'One file per game session; earlier sessions are in logs\\akacross\\.\r\n\r\n'
+        .. '%-8s  %-' .. NAME_WIDTH .. 's  %-5s  %s\r\n')
+        :format(os.date('%Y-%m-%d %H:%M:%S', id), id, 'time', 'script', 'level', 'area: message')
+end
+
+--[[
+    Make `path` this session's file. When its header names this session
+    already (another script got here first, or this one was reloaded) there
+    is nothing to do. Otherwise the file there is the previous session's: it
+    is moved to <dir>/<its start>.log, 0.2's akacross.old.log goes the same
+    way, the header is written, and the oldest kept sessions past `keep` are
+    removed. Returns a warning to show, or nil.
+]]
+local function beginSession(path, o)
+    local id = o.session or M.sessionId()
+    local exists, first = readFirst(o.open, path)
+    local was = exists and tonumber(first:match('%(session (%d+)%)'))
+    if was and math.abs(was - id) <= SESSION_SLACK then return nil end
+
+    local sep = path:match('[/\\]') or '\\'
+    local dir = path:gsub('%.log$', '')
+    pcall(o.fs.mkdir, dir)
+    local warning
+    if exists and first ~= '' then
+        local to = freeName(o.open, dir, sep, stampOf(first) or (os.date('%Y-%m-%d_%H-%M-%S') .. '_unknown'))
+        if not moveAside(o.fs, o.open, path, to) then
+            warning = ('log: could not keep the last session\'s log as %s; starting over'):format(to)
+        end
+    end
+    local legacy = dir .. '.old.log'
+    local hadLegacy, legacyFirst = readFirst(o.open, legacy)
+    if hadLegacy then
+        local to = freeName(o.open, dir, sep, stampOf(legacyFirst) or 'old')
+        if moveAside(o.fs, o.open, legacy, to) then pcall(o.fs.remove, legacy) end
+    end
+
+    local f = o.open(path, 'wb')
+    if f then
+        pcall(f.write, f, header(id))
+        pcall(f.close, f)
+    end
+    pcall(prune, o.fs, dir, sep, o.keep or M.KEEP_SESSIONS)
+    return warning
+end
+
+-- The real filesystem, for a logger not handed one. createDirectory only:
+-- outside MoonLoader (the tests) nothing is ever made on disk by accident.
+local function listDir(dir)
+    local ok, lfs = pcall(require, 'lfs')
+    if not ok or type(lfs) ~= 'table' then return nil end
+    local names = {}
+    local listed = pcall(function() for name in lfs.dir(dir) do names[#names + 1] = name end end)
+    return listed and names or nil
+end
+local REAL_FS = {
+    rename = function(a, b) return os.rename(a, b) end,
+    remove = function(p) return os.remove(p) end,
+    mkdir = function(dir)
+        local mk = native('createDirectory')
+        if type(mk) == 'function' then mk(dir) end
+    end,
+    list = listDir,
+}
 
 --[[
     new{...}
@@ -223,7 +455,12 @@ end
                           inside MoonLoader, off otherwise
       fileFloor           default M.INFO - the file always takes this much
       name                script name on each file line; default thisScript()
+      version             on the START line; default thisScript().version
       openFile(path, mode) defaults to io.open; the tests inject one
+      fs                  {rename, remove, mkdir, list} for the session files;
+                          the tests inject one
+      session             this game session's id; default M.sessionId()
+      keepSessions, sessionMax   default M.KEEP_SESSIONS, M.SESSION_MAX
 ]]
 local pendingAreas = {}   -- scopes made through M.scope before any logger
 
@@ -253,29 +490,42 @@ function M.new(opts)
     if type(filePath) ~= 'string' then filePath = nil end
     local fileFloor = M.level(opts.fileFloor) or M.INFO
     local openFile = opts.openFile or io.open
+    local fs = {}
+    for k, v in pairs(REAL_FS) do fs[k] = (opts.fs and opts.fs[k]) or v end
+    local sessionMax = opts.sessionMax or M.SESSION_MAX
     local fileName = opts.name
     local fileHandle          -- opened on the first line
+    local fileCeil = M.TRACE  -- lowered once this session's file is too big
+    local sinceSizeCheck = 0
     self.filePath = filePath
 
-    -- Open, rotating first when the file has grown too big. Any failure turns
-    -- the file off for this logger and says so once on the console, rather
-    -- than trying again on every line.
+    -- One line: "22:30:24  autobind      DEBUG  area: text", later lines of
+    -- a multi-line text indented to where the text starts.
+    local function fileLine(label, cat, text)
+        local head = ('%s  %-' .. NAME_WIDTH .. 's  %-5s  '):format(os.date('%H:%M:%S'), fileName, label)
+        text = M.clean((cat and (cat .. ': ') or '') .. stripTags(tostring(text)))
+        if text == '' then return (head:gsub('%s+$', '')) .. '\r\n' end
+        if text:find('\n', 1, true) then
+            text = text:gsub('\n', '\r\n' .. (' '):rep(#head))
+        end
+        return head .. text .. '\r\n'
+    end
+
+    -- Open, making it this session's file first if no script has yet. Any
+    -- failure turns the file off for this logger and says so once on the
+    -- console, rather than trying again on every line.
     local function openLog()
         if fileHandle then return fileHandle end
         if not filePath then return nil end
         local dir = filePath:match('^(.*)[/\\]')
-        local mk = native('createDirectory')
-        if dir and type(mk) == 'function' then pcall(mk, dir) end
-        local existing = openFile(filePath, 'rb')
-        if existing then
-            local size = existing:seek('end') or 0
-            existing:close()
-            if size > ROTATE_AT then
-                local old = filePath:gsub('%.log$', '') .. '.old.log'
-                os.remove(old)
-                -- another script may hold it open; then it just keeps growing
-                os.rename(filePath, old)
-            end
+        if dir then pcall(fs.mkdir, dir) end
+        if not sessionChecked[filePath] then
+            sessionChecked[filePath] = true
+            local ok, warning = pcall(beginSession, filePath, {
+                open = openFile, fs = fs, session = opts.session, keep = opts.keepSessions,
+            })
+            if not ok then warning = 'log: ' .. tostring(warning) end
+            if warning then pcall(consoleSink, '[WARN] ' .. warning) end
         end
         local f, err = openFile(filePath, 'ab')
         if not f then
@@ -284,23 +534,52 @@ function M.new(opts)
             return nil
         end
         fileHandle = f
-        fileName = fileName or scriptName() or '?'
-        if not headed[filePath] then
-            headed[filePath] = true
-            f:write(('---- %s  %s started ----\r\n'):format(os.date('%Y-%m-%d %H:%M:%S'), fileName))
-            f:flush()
+        fileName = fileName or scriptName() or 'unknown'
+        if not announced[filePath] then
+            announced[filePath] = true
+            local version = opts.version or scriptField('version')
+            pcall(function()
+                f:write(fileLine('START', nil, version and ('version ' .. version) or ''))
+                f:flush()
+            end)
         end
         return f
     end
 
-    local function fileWrite(line)
+    -- Every so often, how big the file is: a runaway level must not fill the
+    -- disk. Each script keeps its own handle, so each looks for itself.
+    local function sizeCheck(f)
+        sinceSizeCheck = sinceSizeCheck + 1
+        if sinceSizeCheck < SIZE_CHECK_EVERY then return end
+        sinceSizeCheck = 0
+        local ok, size = pcall(f.seek, f, 'end')
+        if not ok or type(size) ~= 'number' then return end
+        local ceil, why = fileCeil, nil
+        if size > 2 * sessionMax then
+            ceil, why = M.OFF, 'nothing more from this script until the next session'
+        elseif size > sessionMax then
+            ceil, why = M.WARN, 'only warnings and errors from this script until the next session'
+        end
+        if ceil < fileCeil then
+            fileCeil = ceil
+            pcall(function()
+                f:write(fileLine('WARN', 'log', ('this session\'s log is past %d MB - %s'):format(
+                    math.floor(size / 1048576), why)))
+                f:flush()
+            end)
+        end
+    end
+
+    local function fileWrite(level, cat, text)
+        if level > fileCeil then return end
         local f = openLog()
         if not f then return end
         local ok = pcall(function()
-            f:write(os.date('%Y-%m-%d %H:%M:%S'), '  ', fileName, '  ', line, '\r\n')
+            f:write(fileLine(M.NAMES[level]:upper(), cat, text))
             f:flush()
         end)
-        if not ok then fileHandle = nil end
+        if not ok then fileHandle = nil; return end
+        sizeCheck(f)
     end
 
     -- Every function here works called either way, log.warn(...) or
@@ -377,9 +656,7 @@ function M.new(opts)
         if level <= console then
             pcall(consoleSink, ('[%s] %s%s'):format(M.NAMES[level]:upper(), head, stripTags(text)))
         end
-        if level <= file then
-            fileWrite(('%-5s %s%s'):format(M.NAMES[level]:upper(), head, stripTags(text)))
-        end
+        if level <= file then fileWrite(level, cat, text) end
         if level <= chat then
             pcall(chatSink, ('{%06x}%s{FFFFFF} %s%s'):format(M.COLORS[level], M.NAMES[level], head, text), level)
         end
@@ -457,14 +734,12 @@ function M.new(opts)
         if buffered then
             local pending = buffered
             buffered = nil
-            -- the session header goes in even when nothing else does, so the
+            -- the START line goes in even when nothing else does, so the
             -- file shows every start and the next line has a context
             openLog()
             for _, m in ipairs(pending) do
                 if m[4] then
-                    if filePath then
-                        fileWrite(('%-5s %s%s'):format(M.NAMES[m[1]]:upper(), m[2] and (m[2] .. ': ') or '', stripTags(m[3])))
-                    end
+                    if filePath then fileWrite(m[1], m[2], m[3]) end
                 else
                     emit(m[1], m[2], m[3])
                 end
@@ -530,8 +805,7 @@ function M.new(opts)
             if #buffered < BUFFER_MAX then buffered[#buffered + 1] = {level, cat, text, true} end
             return
         end
-        local head = cat and (cat .. ': ') or ''
-        fileWrite(('%-5s %s%s'):format(M.NAMES[level]:upper(), head, stripTags(text)))
+        fileWrite(level, cat, text)
     end
 
     --- Close the file; the next line written opens it again.
@@ -596,7 +870,8 @@ function M.new(opts)
             end
             if filePath then
                 local _, _, fileLevel = levels(nil)
-                add(('Also written to logs\\%s (%s and above).'):format(M.FILE_NAME, M.name(fileLevel)))
+                add(('Also written to logs\\%s (%s and above), one game session per file; earlier ones in logs\\%s\\.')
+                    :format(M.FILE_NAME, M.name(fileLevel), (M.FILE_NAME:gsub('%.log$', ''))))
             end
             local on = {}
             for _, area in ipairs(self.knownAreas()) do
@@ -650,6 +925,9 @@ function M.new(opts)
         M.shared = self
         for cat in pairs(pendingAreas) do self.known[cat] = true end
     end
+    -- unbuffered, so nothing waits on load(): open now, so the file has this
+    -- script's START line whether or not it ever logs anything
+    if filePath and not buffered then openLog() end
     return self
 end
 
@@ -729,8 +1007,10 @@ end
     autobind): no startup buffer, because there is no config load to wait
     for; chat defaults to SA-MP's chat under the script's name; and the level
     and areas are loaded from, and saved to, config\akacross\log.txt
-    (`state = false` to opt out, or `state = path`). Any option of new() can
-    be passed; `shared` is implied.
+    (`state = false` to opt out, or `state = path`). `formerly = 'OldName'`
+    is for a script whose script_name changed: with nothing saved under the
+    new name, the old line is loaded and written under the new one. Any
+    option of new() can be passed; `shared` is implied.
 ]]
 function M.setup(opts)
     if M.shared then return M.shared end
@@ -763,8 +1043,12 @@ function M.setup(opts)
     end
     local lg = M.new(o)
     if path then
-        local saved = readStates(path, open)[name]
+        local states = readStates(path, open)
+        local saved = states[name]
+        local carried = not saved and o.formerly and states[o.formerly]
+        saved = saved or carried
         if saved then lg.load{level = saved.level, areas = saved.areas} end
+        if carried then pcall(writeState, path, open, name, lg.state()) end
     end
     lg.statePath = path
     return lg

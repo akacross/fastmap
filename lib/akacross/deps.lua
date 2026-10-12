@@ -36,7 +36,7 @@
 ]]
 
 local deps = {}
-deps._VERSION = '0.9.1'  -- 0.9.0: plan() never manages another mod's own files and never downgrades a newer copy on _COMPAT alone; 0.8.1: planAssets persists the hashes it computed
+deps._VERSION = '0.9.7'  -- 0.9.7: the loaded-modules line is a count at info, the list at debug; 0.9.6: the version-mismatch line logs at info; 0.9.5: the running version read from MoonLoader's userdata script; 0.9.4: syncAssets ignores a manifest for another version; 0.9.3: ensureAssets never answers synchronously; 0.9.2: syncAssets{mod} - a mod's ASSETS against its installed manifest; 0.9.0: plan() never manages another mod's own files and never downgrades a newer copy on _COMPAT alone; 0.8.1: planAssets persists the hashes it computed
 -- The default for this library's `log` option: the script's logger
 -- (akacross.log, level read from each line's words), or print without it.
 local DEFAULT_LOG do
@@ -154,7 +154,11 @@ function deps.load(manifest, opts)
     end
 
     if not opts.quiet then
-        L.info("loaded modules: %s", #report.loaded > 0 and table.concat(report.loaded, ", ") or "none")
+        -- a count at info, the 20-40 names at debug: the list made every
+        -- script's start a wall of text in logs\akacross.log. smoke.sh looks
+        -- for "deps: loaded modules" as proof a mod got past this stage.
+        L.info("loaded modules: %d", #report.loaded)
+        if #report.loaded > 0 then L.debug("modules: %s", table.concat(report.loaded, ", ")) end
         if #report.failed > 0 then
             L.error("failed to load modules: %s", table.concat(report.failed, ", "))
         end
@@ -1706,13 +1710,32 @@ end
     onDone(ok, message, count). A fallback (the PNG beside a DDS) is tried once
     for an entry whose primary download fails, which is what the old
     replace=false + fallbackUrl pair did.
+
+    onDone is NEVER called before ensureAssets returns. With nothing to fetch it
+    still runs on its own lua_thread after the same settle as akacross.updater's
+    fetch, so a caller sees one callback timing whatever the disk holds. hud
+    1.4.50 called initializeHud() from it: the synchronous answer moved that
+    from 250 ms later on its own thread into main() itself, and the game
+    crashed in lua51.dll on every spawn on Horizon (2026-10-08, bisected to hud).
 ]]
+local NOTHING_SETTLE_MS = 250
+
 function deps.ensureAssets(manifest, cfg, onDone)
     cfg = cfg or {}
     onDone = onDone or function() end
     -- planAssets flushes its own hash cache now, like planRelease does.
     local plan = deps.planAssets(manifest, cfg)
-    if #plan.fetch == 0 then onDone(true, 'nothing to fetch', 0) return end
+    if #plan.fetch == 0 then
+        if type(lua_thread) == 'table' and lua_thread.create then
+            lua_thread.create(function()
+                wait(NOTHING_SETTLE_MS)
+                onDone(true, 'nothing to fetch', 0)
+            end)
+        else
+            onDone(true, 'nothing to fetch', 0)   -- a host test: no scheduler
+        end
+        return
+    end
 
     local items = {}
     for _, f in ipairs(plan.fetch) do
@@ -1735,6 +1758,61 @@ function deps.ensureAssets(manifest, cfg, onDone)
             onDone(ok2, ok2 and 'installed the fallback variant' or msg2, n2)
         end)
     end)
+end
+
+--[[
+    syncAssets(cfg, onDone) -> true when it ran, false when there is nothing
+    to work from (BOOT-5).
+
+    The call every mod with ASSETS makes, at startup and for a lazy asset on
+    first use: the installed release's manifest (lib/<mod>/manifest.lua) says
+    what each asset should hash to, and ensureAssets fetches what is missing or
+    REPUBLISHED. False - a working copy, a release without assets in its
+    manifest, or `only` naming an asset it does not list - means the caller
+    keeps its fetch-when-missing fallback. autobind carried this as its own
+    syncAssets; fastmap, hud and hitinformer fetched missing files only.
+
+      cfg.mod          the mod id (lib/<mod>/manifest.lua), or cfg.manifest
+      cfg.version      the running version; default thisScript().version
+      cfg.only         one asset path (the lazy, on-demand case)
+
+    A manifest for ANOTHER version is not this release's and is not used
+    (false, and an info line saying so): its hashes describe that release's assets.
+    A working copy at 0.2.3 still holding the 0.1.9 release's manifest
+    rejected fastmap's current sa_map.dds every start, and fetched the
+    published one and then the PNG fallback again on every launch. deps.sync
+    reads a version mismatch the same way. With no version to compare (a host
+    test, or moondev's '') the manifest is used as before.
+      cfg.includeLazy  lazy assets too
+      cfg.resourceDir, cfg.workDir, cfg.log, cfg.timeoutMs - as ensureAssets
+    onDone(ok, message, count)
+]]
+function deps.syncAssets(cfg, onDone)
+    cfg = cfg or {}
+    local workDir = cfg.workDir or getWorkingDirectory()
+    local m = cfg.manifest
+    if not m and cfg.mod then
+        m = deps.loadManifest(workDir .. '\\lib\\' .. cfg.mod .. '\\manifest.lua')
+    end
+    m = m and deps.checkManifest(m)
+    if not (m and type(m.assets) == 'table' and next(m.assets)) then return false end
+    local running = cfg.version
+    if running == nil and type(thisScript) == 'function' then
+        -- a userdata in MoonLoader (LuaScript), not a table: index it, guarded
+        local ok, v = pcall(function() return thisScript().version end)
+        running = ok and v or nil
+    end
+    if type(running) == 'string' and running ~= '' and m.version ~= running then
+        local log = cfg.log or DEFAULT_LOG
+        -- worded to read as INFO (akacross.log guesses the level from words, and
+        -- "missing" is a warn word): a working copy says this on every start
+        log(('manifest is for %s %s, running %s - fetching only absent files')
+            :format(tostring(m.mod), tostring(m.version), running))
+        return false
+    end
+    if cfg.only and not m.assets[cfg.only] then return false end
+    deps.ensureAssets(m, cfg, onDone)
+    return true
 end
 
 --[[

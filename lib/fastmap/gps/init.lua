@@ -36,7 +36,7 @@ local poiM    = require('fastmap.gps.poi')
 local cfgM    = require('fastmap.gps.config')
 local renderM = require('fastmap.gps.render_map')
 
-local M = { _VERSION = '0.1.0' }
+local M = { _VERSION = '0.1.1' }  -- 0.1.1: logs through akacross.log, never print
 
 local band = bit.band
 local sqrt, floor, max, min = math.sqrt, math.floor, math.max, math.min
@@ -126,12 +126,15 @@ local state = {
 
 local paths = { cache = nil, poi = nil }
 
+-- The script's logger, area `gps` (/fm log gps); a console logger when the
+-- module runs on its own (the host tests).
+local logGps = require('akacross.log').scope('gps')
 local function log(fmt, ...)
     local msg = select('#', ...) > 0 and string.format(fmt, ...) or fmt
     if type(debugMessage) == 'function' then
         debugMessage('[gps] ' .. msg, true, true)
     else
-        print('[gps] ' .. msg)
+        logGps.info('%s', msg)
     end
 end
 

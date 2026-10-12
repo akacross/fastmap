@@ -93,7 +93,7 @@
     load, the tests pass fakes through setup().
 ]]
 
-local M = { _VERSION = '0.4.0' }
+local M = { _VERSION = '0.5.0' }  -- 0.5.0: attach{refresh = hz}: a central pass is recorded at most that often, kept (and its imgui frame held) in between; 0.4.2: the central pass goes through client:send(); 0.4.1: keep() for an unchanged central pass
 
 local render = require('akacross.render')
 
@@ -316,6 +316,11 @@ local generation = 0
 -- every time it changes renderer.
 local attachedPass, attachedVisible = nil, nil
 local central, recording, localReplay, itemLayer = nil, nil, nil, 0
+-- attach{refresh}: how often a central pass is recorded (Hz, or a function
+-- returning Hz or nil for every frame). In between, the host keeps the last
+-- commands. lastRecord is os.clock() of the last accepted recording;
+-- forceRecord asks for the next frame after a keep the host refused.
+local refreshOf, lastRecord, recordedOnce, forceRecord = nil, 0, false, false
 local texturePaths = {}
 
 -- Opt-in per producer: both existing backends keep their measurement and
@@ -338,18 +343,69 @@ local function record(op, args, resource)
     return true
 end
 
+--[[
+    The frame goes to the host through client:send(): commands equal to the
+    last accepted ones become a keep() (nothing encoded, copied or decoded),
+    anything else a full submit - see akacross.overlay_client, which also keeps
+    the /perf kept / sent / changed rows. A client older than 0.1.6 has no
+    send(): plain submit, as before.
+]]
+local function refreshHz()
+    local r = refreshOf
+    if type(r) == 'function' then
+        local ok, value = pcall(r)
+        r = ok and value or nil
+    end
+    r = tonumber(r)
+    return r and r > 0 and r or nil
+end
+
+-- Whether a central pass has to be recorded at `now` rather than kept.
+local function recordDue(now)
+    if forceRecord or not recordedOnce then return true end
+    local hz = refreshHz()
+    return not hz or now - lastRecord >= 1 / hz or now < lastRecord
+end
+
 local function dispatchPass()
     if not central or not central:ready() then return attachedPass() end
+    local now = os.clock()
+    -- Not due: the host paints the last commands again. A producer like hud
+    -- made ~400 small tables a frame recording the same picture (2.5 MB/s).
+    if not recordDue(now) and central:keep() then return end
     local commands, fallback = {}, {}
     recording, localReplay, itemLayer = commands, fallback, 0
     local ok, err = pcall(attachedPass)
     recording, localReplay = nil, nil
     if not ok then error(err, 0) end
-    if not central:submit(activeName, commands) then
+    local accepted
+    if central.send then accepted = central:send(activeName, commands)
+    else accepted = central:submit(activeName, commands) end
+    lastRecord, recordedOnce, forceRecord = now, accepted and true or false, false
+    if not accepted then
         -- Replay the already-computed pass locally on a host failure. Calling
         -- the producer twice would also apply dragging/game logic twice.
         for _, c in ipairs(fallback) do active[c.op](unpack(c.args)) end
     end
+end
+
+--[[
+    The imgui backend runs the pass inside the script's own mimgui frame. With
+    a refresh, that frame need not be built at all while the pass is not due:
+    mimgui HOLD (CanHold/OnHold on the backend's subscription) skips NewFrame
+    and Render when every rendering subscription of the script can hold, and
+    OnHold keeps the central commands. A refused keep records next frame.
+]]
+local function canHold()
+    return central ~= nil and refreshOf ~= nil and central:ready() and not recordDue(os.clock())
+end
+local function onHold()
+    if not (central and central:keep()) then forceRecord = true end
+end
+
+local function attachActive()
+    active.attach(dispatchPass, attachedVisible)
+    if active.hold then active.hold(canHold, onHold) end
 end
 
 --[[
@@ -452,7 +508,8 @@ function M.use(name)
     if attachedPass then active.detach() end
     activeName, active = name, impl
     generation = generation + 1
-    if attachedPass then active.attach(dispatchPass, attachedVisible) end
+    if attachedPass then attachActive() end
+    forceRecord = true
     return true, true
 end
 
@@ -460,7 +517,14 @@ end
 -- The frame
 -- ---------------------------------------------------------------------------
 --[[
-    attach(drawPass, visible) -> true, or false if there is nothing to attach.
+    attach(drawPass, visible[, {refresh = hz}]) -> true, or false if there is
+    nothing to attach.
+
+    refresh (0.5.0; a number, or a function returning one or nil) applies to a
+    central pass: it is recorded at most that many times a second, and the
+    host repaints the last commands in between. The pass has to be a pure
+    picture of state kept elsewhere - anything it advances per call would
+    slow down. Return nil while something needs every frame (dragging).
 
     `drawPass` is called once per frame the HUD is on screen, by whatever the
     active backend decided is the right moment. `visible` is optional and is a
@@ -468,11 +532,13 @@ end
     so this is read at moments the consumer does not choose. Derive it once per
     present and let the predicate read the result.
 ]]
-function M.attach(drawPass, visible)
+function M.attach(drawPass, visible, opts)
     if type(drawPass) ~= 'function' then return false end
     if attachedPass then active.detach() end
     attachedPass, attachedVisible = drawPass, visible
-    active.attach(dispatchPass, visible)
+    refreshOf = type(opts) == 'table' and opts.refresh or nil
+    forceRecord = true
+    attachActive()
     return true
 end
 

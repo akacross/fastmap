@@ -39,7 +39,7 @@
     what the command and the JSON config write to.
 ]]
 
-local M = { _VERSION = '0.1.1' }
+local M = { _VERSION = '0.1.2' }  -- 0.1.2: touch(owner, frame) renews a held script's declarations
 
 local MOD = 4294967296
 -- A producer that stops declaring - closed window, paused script, a frame that
@@ -103,6 +103,19 @@ function M.new()
     --- The effective layer of an entry: an override beats what was declared.
     function w:layerOf(entry)
         return self.priorities[entry.stream] or entry.layer
+    end
+
+    --[[
+        touch(owner, frame): a held script (mimgui HOLD) rendered no frame and
+        so declared nothing, but the host painted its last frame again - its
+        windows are still on screen. Their declarations are renewed with the
+        paint, or after STALE_FRAMES they stopped counting for clicks and
+        cover while still drawn (a 15 Hz panel at 280 fps holds ~18 frames).
+    ]]
+    function w:touch(owner, frame)
+        for _, e in pairs(self.entries) do
+            if e.owner == owner then e.frame = frame end
+        end
     end
 
     --- Drop everything a script owns. Called when it unloads.

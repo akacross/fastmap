@@ -1,5 +1,5 @@
 -- Data-only, frame-buffered ordering for the central overlay renderer.
-local M = { _VERSION = '0.2.0' }
+local M = { _VERSION = '0.3.1' }  -- 0.3.1: lastMiss says why collect rebuilt; 0.3.0: keep() and a collect() that reuses an unchanged result
 local MOD = 4294967296
 local arity = {box = 6, boxBorder = 8, texture = 7, textureUV = 11, text = 5}
 local function finite(n)
@@ -66,16 +66,73 @@ function M.new()
         return true
     end
 
-    function q:collect(frame, live)
-        local result = {}
+    --[[
+        keep(owner, path, name, frame) -> true when the stream's last packet now
+        also stands for `frame`. What a producer sends when it would submit the
+        same commands again: no JSON, no decode, no validated copy - the HUD's
+        usual frame, since its values change a few times a second at most.
+        False (no packet to keep) tells it to submit in full.
+    ]]
+    function q:keep(owner, path, name, frame)
+        local s = self.streams[owner .. ':' .. name]
+        if not s or s.path ~= path then return false end
         local previous = (frame - 1) % MOD
+        local packet = s.frames[frame] or s.frames[previous]
+        if not packet then return false end
+        s.frames[frame] = packet
+        for f in pairs(s.frames) do
+            if f ~= frame and f ~= previous then s.frames[f] = nil end
+        end
+        return true
+    end
+
+    --[[
+        collect() returns the SAME result table while every stream's packet
+        and layer are the ones it was built from - a kept packet is the same
+        object - so the painter can tell an unchanged frame by identity.
+    ]]
+    local lastResult, lastPackets, lastLayers, lastCount = nil, {}, {}, -1
+
+    function q:collect(frame, live)
+        local previous = (frame - 1) % MOD
+        local same, count = lastResult ~= nil, 0
+        -- why the last collect() had to rebuild (q.lastMiss), for /perf rows
+        local why = lastResult == nil and 'first' or nil
         for key, s in pairs(self.streams) do
             if not live(s.owner, s.path) then
                 self.streams[key] = nil
+                same = false
+                why = why or ('stream gone ' .. tostring(s.name))
             else
                 for f in pairs(s.frames) do
                     if f ~= frame and f ~= previous then s.frames[f] = nil end
                 end
+                local packet = s.frames[previous]
+                if packet then
+                    count = count + 1
+                    local layer = self.priorities[s.name] or packet.priority
+                    if lastPackets[count] ~= packet then
+                        same = false
+                        why = why or ('new packet ' .. tostring(s.name))
+                    elseif lastLayers[count] ~= layer then
+                        same = false
+                        why = why or ('layer ' .. tostring(s.name))
+                    end
+                    lastPackets[count], lastLayers[count] = packet, layer
+                end
+            end
+        end
+        if same and count == lastCount then
+            self.lastMiss = nil
+            return lastResult
+        end
+        self.lastMiss = why or ('streams %d -> %d'):format(lastCount, count)
+        lastCount = count
+        for i = count + 1, #lastPackets do lastPackets[i], lastLayers[i] = nil, nil end
+
+        local result = {}
+        for _, s in pairs(self.streams) do
+            do
                 local packet = s.frames[previous]
                 if packet then
                     for i, c in ipairs(packet.commands) do
@@ -95,6 +152,7 @@ function M.new()
             if a.owner ~= b.owner then return a.owner < b.owner end
             return a.index < b.index
         end)
+        lastResult = result
         return result
     end
 

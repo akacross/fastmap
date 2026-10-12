@@ -26,7 +26,7 @@ local radarM = require('fastmap.radar')
 -- pumps it.
 local tilesM = require('fastmap.tiles')
 
-local M = { _VERSION = '0.6.0' }
+local M = { _VERSION = '0.6.3' }  -- 0.6.3: the rotation read once per draw, vehicles from a 10 Hz snapshot; 0.6.2: /perf rows per renderMap pass; 0.6.1: markers without per-frame allocation, hidden players skipped first
 
 -- autobind.capture loads after this module in the entry sequence, so it
 -- can't be top-required here; resolved on first use (a cache hit - the
@@ -200,11 +200,27 @@ local function fastmapIconSizesUpdate(mapName)
     end
 end
 
-local function ImRotate(vec, cos_a, sin_a)
-    return imgui.ImVec2(
-        vec.x * cos_a - vec.y * sin_a,
-        vec.x * sin_a + vec.y * cos_a
-    )
+--[[
+    Scratch vectors for the per-marker draws. ImGui takes ImVec2/ImVec4 BY
+    VALUE, so one set serves every marker; a fresh cdata per point and per
+    colour was most of the minimap's 3.8 MB/s (/perf, 2026-10-09). Valid only
+    until the next call that fills them.
+]]
+-- One table, not seven locals: this chunk sits at Lua's 200-local limit.
+-- Defined above everything that uses it (the projection reads its rotation
+-- cache); mark.timed and mark.arrow are added further down.
+local mark = {v1 = imgui.ImVec2(0, 0), v2 = imgui.ImVec2(0, 0), v3 = imgui.ImVec2(0, 0), v4 = imgui.ImVec2(0, 0),
+              c = imgui.ImVec4(0, 0, 0, 0),
+              drawn = {}, pass = 0,   -- fastmapPlayers: SA-MP id -> the pass that drew it
+              -- renderMap's rotation, read once per draw (getGameRadarOrientation)
+              orientCaching = false, orient = nil,
+              -- fastmapVehicles' snapshot of the empty vehicles (VEHICLE_REFRESH_MS)
+              veh = {n = 0, x = {}, y = {}, z = {}, at = -math.huge}}
+function mark.sv(v, x, y) v.x, v.y = x, y; return v end
+function mark.u32(r, g, b, a)
+    local c = mark.c
+    c.x, c.y, c.z, c.w = r, g, b, a
+    return imgui.GetColorU32Vec4(c)
 end
 
 local CCamera = ffi.cast("void*", 0xB6F028)
@@ -237,6 +253,9 @@ local function getPointAtAndCamera(range)
 end
 
 local function getGameRadarOrientation()
+    -- Inside renderMap the camera cannot move: read it once per draw, not once
+    -- per projected point (every vehicle, every gang zone corner).
+    if mark.orient then return mark.orient end
     if not doesCharExist(PLAYER_PED) then
         return 0 -- no rotation offset until the player has spawned
     end
@@ -248,6 +267,7 @@ local function getGameRadarOrientation()
     elseif rad > math.pi then
         rad = rad - 2 * math.pi
     end
+    if mark.orientCaching then mark.orient = rad end
     return rad
 end
   
@@ -281,9 +301,9 @@ local function convertGameCoordsToImGuiMapCoords(gameX, gameY, centerX, centerY,
         local ang = getGameRadarOrientation()
         local cos_a = math.cos(ang)
         local sin_a = math.sin(ang)
-        local rotated = ImRotate(imgui.ImVec2(relX, relY), cos_a, sin_a)
-
-        return centerMapX + rotated.x, centerMapY + rotated.y
+        -- rotated in place: an ImVec2 per projected point was an allocation
+        -- per vehicle and per gang zone corner, every frame
+        return centerMapX + relX * cos_a - relY * sin_a, centerMapY + relX * sin_a + relY * cos_a
     end
 
     return mapX, mapY
@@ -1192,9 +1212,37 @@ local function fastmapRenderMap(drawList, scrollX, scrollY, windowPos, name)
     end
 end
 
--- scratch color reused across every zone every frame (was a fresh table
--- per zone per frame - with a full pool that's up to 1024 allocations)
-local gzScratchColor = {r = 0, g = 0, b = 0, a = 0.6}
+
+--[[
+    /perf rows per renderMap pass (akacross.perf): "ui:MiniMap/tiles" and the
+    like, nested under the window's own ui:MiniMap row, so one in-game
+    /perf report says which pass the minimap's time goes to. Off, a pass costs
+    one flag check. Keys are built once per window and pass.
+]]
+do
+    local ok, perf = pcall(require, 'akacross.perf')
+    mark.perf = ok and type(perf) == 'table' and perf or nil
+end
+mark.keys = setmetatable({}, {__index = function(byWindow, name)
+    local keys = setmetatable({}, {__index = function(t, pass)
+        local key = 'ui:' .. tostring(name) .. '/' .. pass
+        t[pass] = key
+        return key
+    end})
+    byWindow[name] = keys
+    return keys
+end})
+function mark.finish(key, t0, m0, ...)
+    mark.perf.finish(key, t0, m0, true)
+    return ...
+end
+--- mark.timed(window, pass, fn, ...) -> fn(...), timed while /perf is on.
+function mark.timed(name, pass, fn, ...)
+    local perf = mark.perf
+    if not (perf and perf.on) then return fn(...) end
+    local t0, m0 = perf.begin()
+    return mark.finish(mark.keys[name][pass], t0, m0, fn(...))
+end
 
 local function fastmapGangzones(drawList, scrollX, scrollY, windowPos, name)
     -- DrawRadarGangOverlay is called from inside DrawRadarMap, so the turfs go
@@ -1215,16 +1263,23 @@ local function fastmapGangzones(drawList, scrollX, scrollY, windowPos, name)
 
         for i = 0, 1023 do
             if gangZoneData.iIsListed[i] ~= 0 and gangZoneData.pGangzone[i] ~= nil then
-                local pos = gangZoneData.pGangzone[i].fPosition
-                local mainColor = colors.convertColor(gangZoneData.pGangzone[i].dwColor, true, true)
-                local altColor = colors.convertColor(gangZoneData.pGangzone[i].dwAltColor or gangZoneData.pGangzone[i].dwColor, true, true)
+                local zone = gangZoneData.pGangzone[i]
+                local pos = zone.fPosition
+                -- The flash blend, straight from the packed colours: two
+                -- colour tables and an ImVec4 per zone per frame were most of
+                -- this pass's allocation. Channels as convertColor read them
+                -- (0xAARRGGBB); the ImVec4 below swaps r and b, as it always did.
+                local dw = zone.dwColor
+                local alt = zone.dwAltColor or dw
+                local r0, ra = bit.band(bit.rshift(dw, 16), 0xFF), bit.band(bit.rshift(alt, 16), 0xFF)
+                local g0, ga = bit.band(bit.rshift(dw, 8), 0xFF), bit.band(bit.rshift(alt, 8), 0xFF)
+                local b0, ba = bit.band(dw, 0xFF), bit.band(alt, 0xFF)
+                local col = mark.u32(
+                    (b0 + (ba - b0) * flashFactor) / 255,
+                    (g0 + (ga - g0) * flashFactor) / 255,
+                    (r0 + (ra - r0) * flashFactor) / 255,
+                    bit.band(bit.rshift(dw, 24), 0xFF) / 255 * zoneOpacity)
 
-                local currentColor = gzScratchColor
-                currentColor.r = mainColor.r + (altColor.r - mainColor.r) * flashFactor
-                currentColor.g = mainColor.g + (altColor.g - mainColor.g) * flashFactor
-                currentColor.b = mainColor.b + (altColor.b - mainColor.b) * flashFactor
-                currentColor.a = (mainColor.a or 0.6) * zoneOpacity
-            
                 local minX, maxX = math.min(pos[0], pos[2]), math.max(pos[0], pos[2])
                 local minY, maxY = math.min(pos[1], pos[3]), math.max(pos[1], pos[3])
                 if currentMapRotationEnabled then
@@ -1233,12 +1288,6 @@ local function fastmapGangzones(drawList, scrollX, scrollY, windowPos, name)
                     local x3, y3 = convertGameCoordsToImGuiMapCoords(maxX, maxY, nil, nil, mapData.zoom[0])
                     local x4, y4 = convertGameCoordsToImGuiMapCoords(minX, maxY, nil, nil, mapData.zoom[0])
 
-                    local col = imgui.GetColorU32Vec4(imgui.ImVec4(
-                        currentColor.b,
-                        currentColor.g,
-                        currentColor.r,
-                        currentColor.a
-                    ))
                     drawMapZoneQuad(drawList,
                         x1 - scrollX + windowPos.x, y1 - scrollY + windowPos.y,
                         x2 - scrollX + windowPos.x, y2 - scrollY + windowPos.y,
@@ -1254,14 +1303,7 @@ local function fastmapGangzones(drawList, scrollX, scrollY, windowPos, name)
                     local screenX2 = x2 - scrollX + windowPos.x
                     local screenY2 = y2 - scrollY + windowPos.y
 
-                    drawMapZoneRect(drawList, screenX1, screenY1, screenX2, screenY2,
-                        imgui.GetColorU32Vec4(imgui.ImVec4(
-                            currentColor.b,
-                            currentColor.g,
-                            currentColor.r,
-                            currentColor.a
-                        ))
-                    )
+                    drawMapZoneRect(drawList, screenX1, screenY1, screenX2, screenY2, col)
                 end
             end
         end
@@ -1565,12 +1607,13 @@ local function renderSpriteBlip(drawList, scrollX, scrollY, windowPos, name, spr
         return
     end
 
+    local sv = mark.sv
     drawList:AddImage(
         imguiTextures.mapIcons,
-        imgui.ImVec2(screenX - (borderSize / 2), screenY - (borderSize / 2)),
-        imgui.ImVec2(screenX + size + (borderSize / 2), screenY + size + (borderSize / 2)),
-        imgui.ImVec2(u0, v0),
-        imgui.ImVec2(u1, v1),
+        sv(mark.v1, screenX - (borderSize / 2), screenY - (borderSize / 2)),
+        sv(mark.v2, screenX + size + (borderSize / 2), screenY + size + (borderSize / 2)),
+        sv(mark.v3, u0, v0),
+        sv(mark.v4, u1, v1),
         drawTint
     )
 end
@@ -1823,6 +1866,17 @@ local LEGACY_JOINS = (function()
 end)()
 local TRIANGLE_STROKE = LEGACY_JOINS and 2.0 or 1.0
 
+-- A height marker's arrow: up (the target is above you) or down.
+function mark.arrow(cx, cy, half, up)
+    local sv = mark.sv
+    if up then
+        return sv(mark.v1, cx, cy - half - HEIGHT_TRI_PAD), sv(mark.v2, cx - half - HEIGHT_TRI_PAD, cy + half),
+            sv(mark.v3, cx + half + HEIGHT_TRI_PAD, cy + half)
+    end
+    return sv(mark.v1, cx, cy + half + HEIGHT_TRI_PAD), sv(mark.v2, cx - half - HEIGHT_TRI_PAD, cy - half),
+        sv(mark.v3, cx + half + HEIGHT_TRI_PAD, cy - half)
+end
+
 local function outlinedTriangle(drawList, p1, p2, p3, fillCol, lineCol, width)
     drawList:AddTriangleFilled(p1, p2, p3, fillCol)
     if width > 0 then
@@ -1833,11 +1887,12 @@ end
 -- A height marker's box, filled then outlined. `width` 0 is no outline at all:
 -- AddRect draws anything under 1px as 1px, so it has to be skipped, not thin.
 local function outlinedBox(drawList, bx, by, box, fillCol, lineCol, width, rounding)
-    drawList:AddRectFilled(imgui.ImVec2(bx, by), imgui.ImVec2(bx + box, by + box), fillCol, rounding or 0)
+    local sv = mark.sv
+    drawList:AddRectFilled(sv(mark.v1, bx, by), sv(mark.v2, bx + box, by + box), fillCol, rounding or 0)
     if width > 0 then
         drawList:AddRect(
-            imgui.ImVec2(bx - (width / 2), by - (width / 2)),
-            imgui.ImVec2(bx + box + (width / 2), by + box + (width / 2)),
+            sv(mark.v1, bx - (width / 2), by - (width / 2)),
+            sv(mark.v2, bx + box + (width / 2), by + box + (width / 2)),
             lineCol, 0.0, 0, width)
     end
 end
@@ -1852,7 +1907,7 @@ local STYLE_YOU = imgui.ImVec4(0xAF / 255, 0xAF / 255, 0xAF / 255, 0.95)       -
 local function outlineColor(name, alpha)
     local look = styleOf(name)
     local c = look and look.Markers.Outline or STYLE_BLACK
-    return imgui.GetColorU32Vec4(imgui.ImVec4(c.x, c.y, c.z, c.w * alpha))
+    return mark.u32(c.x, c.y, c.z, c.w * alpha)
 end
 
 local function outlineWidth(name)
@@ -1887,7 +1942,7 @@ renderCheckpoint = function(drawList, scrollX, scrollY, windowPos, name, cpX, cp
     -- checkpoints too so every shape on the map reads the same way.
     local ABOVE_THRESHOLD, BELOW_THRESHOLD = 2.0, -4.0
     local cx, cy = checkpointScreenX + half, checkpointScreenY + half
-    local fillCol = imgui.GetColorU32Vec4(imgui.ImVec4(cpColor.r / 255, cpColor.g / 255, cpColor.b / 255, cpColor.a / 255))
+    local fillCol = mark.u32(cpColor.r / 255, cpColor.g / 255, cpColor.b / 255, cpColor.a / 255)
     if dz <= ABOVE_THRESHOLD and dz >= BELOW_THRESHOLD then --middle
         -- Matched to the arrow's ink rather than drawn at `size` (heightBoxSide),
         -- and centred on (cx, cy) - the same point the arrow branches use - so
@@ -1896,60 +1951,56 @@ renderCheckpoint = function(drawList, scrollX, scrollY, windowPos, name, cpX, cp
         outlinedBox(drawList, cx - box / 2, cy - box / 2, box, fillCol,
             outlineColor(name, cpColor.a / 255), borderSize)
     elseif dz < BELOW_THRESHOLD then -- below the player: down-pointing (RADAR_TRACE_HIGH)
-        local p1 = imgui.ImVec2(cx, cy + half + HEIGHT_TRI_PAD)
-        local p2 = imgui.ImVec2(cx - half - HEIGHT_TRI_PAD, cy - half)
-        local p3 = imgui.ImVec2(cx + half + HEIGHT_TRI_PAD, cy - half)
-        outlinedTriangle(drawList, p1, p2, p3, fillCol, outlineColor(name, cpColor.a / 255), borderSize)
+        local lineCol = outlineColor(name, cpColor.a / 255)
+        local p1, p2, p3 = mark.arrow(cx, cy, half, false)
+        outlinedTriangle(drawList, p1, p2, p3, fillCol, lineCol, borderSize)
     else -- above the player: up-pointing (RADAR_TRACE_LOW)
-        local p1 = imgui.ImVec2(cx, cy - half - HEIGHT_TRI_PAD)
-        local p2 = imgui.ImVec2(cx - half - HEIGHT_TRI_PAD, cy + half)
-        local p3 = imgui.ImVec2(cx + half + HEIGHT_TRI_PAD, cy + half)
-        outlinedTriangle(drawList, p1, p2, p3, fillCol, outlineColor(name, cpColor.a / 255), borderSize)
+        local lineCol = outlineColor(name, cpColor.a / 255)
+        local p1, p2, p3 = mark.arrow(cx, cy, half, true)
+        outlinedTriangle(drawList, p1, p2, p3, fillCol, lineCol, borderSize)
     end
 end
 
-local renderVehicle = function(drawList, scrollX, scrollY, windowPos, name, vX, vY, vZ)
-    local mapData = customMapData[name]
-    local size = mapData.sizes.Vehicle[0]
-    local borderSize = mapData.borderSizes.Vehicle[0] * outlineWidth(name)
-    local vehicleX, vehicleY = convertGameCoordsToImGuiMapCoords(vX, vY, nil, nil, mapData.zoom[0])
-    local half = size / 2
+-- One empty vehicle. Everything that is the same for every vehicle (sizes,
+-- colours, your height, the zoom) comes in `v`, worked out once per pass.
+local renderVehicle = function(drawList, scrollX, scrollY, windowPos, v, vX, vY, vZ)
+    local vehicleX, vehicleY = convertGameCoordsToImGuiMapCoords(vX, vY, nil, nil, v.zoom)
+    local half = v.half
     local vehicleScreenX = vehicleX - scrollX + windowPos.x - half
     local vehicleScreenY = vehicleY - scrollY + windowPos.y - half
     vehicleScreenX, vehicleScreenY = calculateEdgeOfScreen(windowPos, half, vehicleScreenX, vehicleScreenY,
-        half + borderSize / 2)
+        half + v.borderSize / 2)
     if vehicleScreenX == nil or vehicleScreenY == nil then return end
-    local look = styleOf(name)
-    local fillCol = imgui.GetColorU32Vec4(look and look.Markers.Vehicle or STYLE_VEHICLE)
-    local lineCol = outlineColor(name, 1.0)
-    local _, _, playerZ = getCharCoordinates(PLAYER_PED)
-    local dz = vZ - playerZ
-    local thrDown = 2.0 
+    local dz = vZ - v.playerZ
+    local thrDown = 2.0
     local thrUp = 4.0
     local cx = vehicleScreenX + half
     local cy = vehicleScreenY + half
     if dz >= -thrUp and dz <= thrDown then
         -- Matched to the arrow's ink rather than drawn at `size` (heightBoxSide),
         -- centred on the same point the arrow branches use.
-        local box = heightBoxSide(size)
-        outlinedBox(drawList, cx - box / 2, cy - box / 2, box, fillCol, lineCol, borderSize)
+        local box = v.box
+        outlinedBox(drawList, cx - box / 2, cy - box / 2, box, v.fillCol, v.lineCol, v.borderSize)
     elseif dz < -thrUp then
-        local p1 = imgui.ImVec2(cx, cy + half + HEIGHT_TRI_PAD)
-        local p2 = imgui.ImVec2(cx - half - HEIGHT_TRI_PAD, cy - half)
-        local p3 = imgui.ImVec2(cx + half + HEIGHT_TRI_PAD, cy - half)
-        outlinedTriangle(drawList, p1, p2, p3, fillCol, lineCol, borderSize)
+        local p1, p2, p3 = mark.arrow(cx, cy, half, false)
+        outlinedTriangle(drawList, p1, p2, p3, v.fillCol, v.lineCol, v.borderSize)
     elseif dz > thrDown then
-        -- was `cy and cx or cx`, a leftover that evaluated to cx either way
-        local p1 = imgui.ImVec2(cx, cy - half - HEIGHT_TRI_PAD)
-        local p2 = imgui.ImVec2(cx - half - HEIGHT_TRI_PAD, cy + half)
-        local p3 = imgui.ImVec2(cx + half + HEIGHT_TRI_PAD, cy + half)
-        outlinedTriangle(drawList, p1, p2, p3, fillCol, lineCol, borderSize)
+        local p1, p2, p3 = mark.arrow(cx, cy, half, true)
+        outlinedTriangle(drawList, p1, p2, p3, v.fillCol, v.lineCol, v.borderSize)
     end
 end
 
 local showAllPlayers = false -- default: only show players the server wants on the map
 
 local renderPlayer = function(drawList, scrollX, scrollY, windowPos, name, pX, pY, pZ, color)
+    -- Alpha FIRST. It is the server's visibility control, the top byte of
+    -- sampGetPlayerColor (0xAARRGGBB): on an RP server it is 00 for ordinary
+    -- players and raised only for the ones the server wants on the map - most
+    -- wanted, hunted, turf participants. Never force it opaque: that takes
+    -- visibility away from the server. Most players are hidden, so nothing
+    -- below (projection, edge clamp, colour) is spent on them.
+    local alpha = showAllPlayers and 0.8 or bit.band(bit.rshift(color, 24), 0xFF) / 255
+    if alpha <= 0 then return end
     local mapData = customMapData[name]
     local size = mapData.sizes.Player[0]
     local rounding = mapData.borderSizes.Player[0]
@@ -1961,17 +2012,10 @@ local renderPlayer = function(drawList, scrollX, scrollY, windowPos, name, pX, p
     playerScreenX, playerScreenY = calculateEdgeOfScreen(windowPos, half, playerScreenX, playerScreenY,
         half + borderSize / 2)
     if playerScreenX == nil or playerScreenY == nil then return end
-    -- Alpha is the SERVER's visibility control, and it lives in the top byte of
-    -- sampGetPlayerColor (0xAARRGGBB). On an RP server it sits at 00 for ordinary
-    -- players and is only raised for ones the server wants on the map - most
-    -- wanted, hunted, turf participants - so the `a > 0` test below is exactly
-    -- what keeps everyone else off it. Never force this opaque: that takes
-    -- visibility away from the server and hands it to us.
-    local playerColor = colors.convertColor(color, true, true)
-    if showAllPlayers then -- only if its true
-        playerColor.a = 0.8
-    end
-    if playerColor.a > 0 then
+    local fillCol = mark.u32(bit.band(bit.rshift(color, 16), 0xFF) / 255, bit.band(bit.rshift(color, 8), 0xFF) / 255,
+        bit.band(color, 0xFF) / 255, alpha)
+    local lineCol = outlineColor(name, alpha)
+    do
         local _, _, playerZ = getCharCoordinates(PLAYER_PED)
         local dz = pZ - playerZ
         local thrDown = 2.0
@@ -1986,21 +2030,13 @@ local renderPlayer = function(drawList, scrollX, scrollY, windowPos, name, pX, p
             local box = heightBoxSide(size)
             -- rounded by the built-in border, as it always was, however wide
             -- the Style tab makes the outline
-            outlinedBox(drawList, cx - box / 2, cy - box / 2, box,
-                imgui.GetColorU32Vec4(imgui.ImVec4(playerColor.r, playerColor.g, playerColor.b, playerColor.a)),
-                outlineColor(name, playerColor.a), borderSize, rounding)
+            outlinedBox(drawList, cx - box / 2, cy - box / 2, box, fillCol, lineCol, borderSize, rounding)
         elseif dz > -thrUp then
-            local p1 = imgui.ImVec2(cx, cy - half - HEIGHT_TRI_PAD)
-            local p2 = imgui.ImVec2(cx - half - HEIGHT_TRI_PAD, cy + half)
-            local p3 = imgui.ImVec2(cx + half + HEIGHT_TRI_PAD, cy + half)
-            local fillCol = imgui.GetColorU32Vec4(imgui.ImVec4(playerColor.r, playerColor.g, playerColor.b, playerColor.a))
-            outlinedTriangle(drawList, p1, p2, p3, fillCol, outlineColor(name, playerColor.a), borderSize)
+            local p1, p2, p3 = mark.arrow(cx, cy, half, true)
+            outlinedTriangle(drawList, p1, p2, p3, fillCol, lineCol, borderSize)
         elseif dz < thrDown then
-            local p1 = imgui.ImVec2(cx, cy + half + HEIGHT_TRI_PAD)
-            local p2 = imgui.ImVec2(cx - half - HEIGHT_TRI_PAD, cy - half)
-            local p3 = imgui.ImVec2(cx + half + HEIGHT_TRI_PAD, cy - half)
-            local fillCol = imgui.GetColorU32Vec4(imgui.ImVec4(playerColor.r, playerColor.g, playerColor.b, playerColor.a))
-            outlinedTriangle(drawList, p1, p2, p3, fillCol, outlineColor(name, playerColor.a), borderSize)
+            local p1, p2, p3 = mark.arrow(cx, cy, half, false)
+            outlinedTriangle(drawList, p1, p2, p3, fillCol, lineCol, borderSize)
         end
     end
 end
@@ -2028,20 +2064,70 @@ local function fastmapCheckpoints(drawList, scrollX, scrollY, windowPos, name)
     end
 end
 
+--[[
+    Empty vehicles. Three game calls per streamed vehicle (driver, exists,
+    position) every frame were half the minimap's time on Horizon, where the
+    streamed area is full of parked cars (/perf ui:MiniMap/vehicles 0.45 ms of
+    0.92, 2026-10-09). The list and positions are read 10 times a second and
+    drawn every frame from that; a parked car does not move, and one somebody
+    takes is gone within VEHICLE_REFRESH_MS.
+]]
+local VEHICLE_REFRESH_MS = 100
+local vehicleStyle = {}   -- per pass: what every vehicle shares
+
 local function fastmapVehicles(drawList, scrollX, scrollY, windowPos, name)
-    for _, vehicle in ipairs(getAllVehicles()) do
-        if getDriverOfCar(vehicle) == -1 and doesVehicleExist(vehicle) then
-            local vX, vY, vZ = getCarCoordinates(vehicle)
-            renderVehicle(drawList, scrollX, scrollY, windowPos, name, vX, vY, vZ)
+    local snap = mark.veh
+    local now = os.clock() * 1000
+    if now - snap.at >= VEHICLE_REFRESH_MS then
+        snap.at = now
+        local n, xs, ys, zs = 0, snap.x, snap.y, snap.z
+        for _, vehicle in ipairs(getAllVehicles()) do
+            if getDriverOfCar(vehicle) == -1 and doesVehicleExist(vehicle) then
+                n = n + 1
+                xs[n], ys[n], zs[n] = getCarCoordinates(vehicle)
+            end
         end
+        snap.n = n
+    end
+    if snap.n == 0 then return end
+
+    local mapData = customMapData[name]
+    local v = vehicleStyle
+    local size = mapData.sizes.Vehicle[0]
+    v.zoom, v.half, v.box = mapData.zoom[0], size / 2, heightBoxSide(size)
+    v.borderSize = mapData.borderSizes.Vehicle[0] * outlineWidth(name)
+    local look = styleOf(name)
+    v.fillCol = imgui.GetColorU32Vec4(look and look.Markers.Vehicle or STYLE_VEHICLE)
+    v.lineCol = outlineColor(name, 1.0)
+    local _, _, playerZ = getCharCoordinates(PLAYER_PED)
+    v.playerZ = playerZ
+    local xs, ys, zs = snap.x, snap.y, snap.z
+    for i = 1, snap.n do
+        renderVehicle(drawList, scrollX, scrollY, windowPos, v, xs[i], ys[i], zs[i])
     end
 end
 
 local function fastmapPlayers(drawList, scrollX, scrollY, windowPos, name)
-    local capturedIds = {}
-    for _, data in ipairs(getVisiblePlayers(-1, "all")) do
-        renderPlayer(drawList, scrollX, scrollY, windowPos, name, data.pos.x, data.pos.y, data.pos.z, data.playerColor)
-        capturedIds[data.playerId] = true
+    -- which SA-MP ids this pass drew: a stamp, not a fresh table per frame
+    local pass = mark.pass + 1
+    mark.pass = pass
+    local drawn = mark.drawn
+    -- Streamed players straight off the game's ped list. This used to go
+    -- through getVisiblePlayers, which built a table, a position table and a
+    -- nickname string per player and sorted them, every frame - for a draw
+    -- that needs the id, the position and the colour.
+    for _, handle in pairs(getAllChars()) do
+        if handle ~= PLAYER_PED then
+            local result, id = sampGetPlayerIdByCharHandle(handle)
+            if result and not sampIsPlayerPaused(id) then
+                drawn[id] = pass
+                local color = safeGetPlayerColor(id)
+                if showAllPlayers or bit.band(bit.rshift(color, 24), 0xFF) > 0 then
+                    local px, py, pz = getCharCoordinates(handle)
+                    renderPlayer(drawList, scrollX, scrollY, windowPos, name, px, py, pz, color)
+                end
+            end
+        end
     end
 
     -- Off-stream players, read straight out of CRadar::ms_RadarTrace: SA-MP
@@ -2062,14 +2148,14 @@ local function fastmapPlayers(drawList, scrollX, scrollY, windowPos, name)
         local icon = radarTrace[i]
         if bit.band(icon.m_Flags1, RADAR_FLAGS1.TRACKING) ~= 0 and icon.m_nBlipSprite == RADAR_SPRITE_NONE then
             local _, _, display, blipType = calculateRadarFlags(icon.m_Flags1, icon.m_Flags2)
-            -- tonumber: m_nColour is uint32 cdata and capturedIds is keyed by
-            -- the plain ids getVisiblePlayers returns. A cdata key is the cdata
-            -- object, so the raw field matched nothing - not the streamed
-            -- players above it, and not even another trace for the same id.
+            -- tonumber: m_nColour is uint32 cdata and `drawn` is keyed by
+            -- plain ids. A cdata key is the cdata object, so the raw field
+            -- matched nothing - not the streamed players above it, and not even
+            -- another trace for the same id.
             local id = tonumber(icon.m_nColour)
             if blipShowsOnRadar(display) and blipType == BLIP_COORD
-               and traceIsPlayerMarker(icon) and not capturedIds[id] then
-                capturedIds[id] = true
+               and traceIsPlayerMarker(icon) and drawn[id] ~= pass then
+                drawn[id] = pass
                 renderPlayer(drawList, scrollX, scrollY, windowPos, name,
                     icon.m_vPosition.x, icon.m_vPosition.y, icon.m_vPosition.z,
                     safeGetPlayerColor(id))
@@ -2093,7 +2179,7 @@ local COMPASS_BOX = imgui.ImVec4(0, 0, 0, 0.6)
 local COMPASS_WHITE = imgui.ImVec4(1, 1, 1, 1)
 
 local function styled(vec, opacity)
-    return imgui.GetColorU32Vec4(imgui.ImVec4(vec.x, vec.y, vec.z, vec.w * opacity))
+    return mark.u32(vec.x, vec.y, vec.z, vec.w * opacity)
 end
 
 local function fastmapCompass(drawList, scrollX, scrollY, windowPos, name)
@@ -2176,19 +2262,20 @@ local function fastmapCompass(drawList, scrollX, scrollY, windowPos, name)
             local bottom = top + (half * 2)
             -- At least the border, as it always was, unless the box is square.
             local cr = roundness > 0 and math.max(borderSize, (right - left) * roundness) or 0
-            drawList:AddRectFilled(imgui.ImVec2(left, top), imgui.ImVec2(right, bottom), boxCol, cr)
+            local sv = mark.sv
+            drawList:AddRectFilled(sv(mark.v1, left, top), sv(mark.v2, right, bottom), boxCol, cr)
             if borderSize > 0 then
                 -- nil, not 0, for rounding_corners: 0 is truthy and means "no corners".
-                drawList:AddRect(imgui.ImVec2(left, top), imgui.ImVec2(right, bottom), lineCol, cr, nil, borderSize)
+                drawList:AddRect(sv(mark.v1, left, top), sv(mark.v2, right, bottom), lineCol, cr, nil, borderSize)
             end
             if overlayFont then
                 local ts = overlayFont:CalcTextSizeA(labelPx, 9999.0, 0.0, c.label)
                 drawList:AddTextFontPtr(overlayFont, labelPx,
-                    imgui.ImVec2(left + half - (ts.x / 2) + 1, top + half - (ts.y / 2)),
+                    sv(mark.v3, left + half - (ts.x / 2) + 1, top + half - (ts.y / 2)),
                     letterCol, c.label)
             else
                 local ts = imgui.CalcTextSize(c.label)
-                drawList:AddText(imgui.ImVec2(left + half - (ts.x / 2) + 1,
+                drawList:AddText(sv(mark.v3, left + half - (ts.x / 2) + 1,
                     top + half - (ts.y / 2)), letterCol, c.label)
             end
         end
@@ -2482,6 +2569,7 @@ local function fastmapFlightControls(drawList, windowPos, name)
 end
 
 local function renderMap(name)
+    mark.orientCaching, mark.orient = true, nil
     local mapData = customMapData[name]
     imgui.SetCursorPos(imgui.ImVec2(0, 0))
     imgui.PushStyleVarVec2(imgui.StyleVar.ItemSpacing, windowSpacing)
@@ -2498,7 +2586,7 @@ local function renderMap(name)
                 currentMapRotationCenterX, currentMapRotationCenterY = nil, nil
             end
         end
-        local pendingScrollX, pendingScrollY = fastmapZoomAndDrag(name)
+        local pendingScrollX, pendingScrollY = mark.timed(name, 'zoomDrag', fastmapZoomAndDrag, name)
 
         local drawList = imgui.GetWindowDrawList()
         local windowPos = imgui.GetWindowPos()
@@ -2542,7 +2630,7 @@ local function renderMap(name)
         local mapX, mapY = convertGameCoordsToImGuiMapCoords(playerX, playerY, playerX, playerY, mapData.zoom[0])
 
         -- Centring runs after the zoom/drag and overrides it when it fires.
-        local centredScrollX, centredScrollY = fastmapCenterOnPlayer(mapX, mapY, name)
+        local centredScrollX, centredScrollY = mark.timed(name, 'center', fastmapCenterOnPlayer, mapX, mapY, name)
         if centredScrollX ~= nil then
             pendingScrollX, pendingScrollY = centredScrollX, centredScrollY
         end
@@ -2557,10 +2645,10 @@ local function renderMap(name)
         local scrollX = pendingScrollX or imgui.GetScrollX()
         local scrollY = pendingScrollY or imgui.GetScrollY()
 
-        setWayPointOnMap(scrollX, scrollY, windowPos, name)
+        mark.timed(name, 'waypoint', setWayPointOnMap, scrollX, scrollY, windowPos, name)
 
         local w, h = mapData.childSize.x, mapData.childSize.y
-        buildMapRound(windowPos.x, windowPos.y, w, h, inset,
+        mark.timed(name, 'frameShape', buildMapRound, windowPos.x, windowPos.y, w, h, inset,
             mapFrameRounding(name, w, h), mapFrameCircle(name))
 
         if not blank then
@@ -2569,9 +2657,9 @@ local function renderMap(name)
             drawList:PushClipRect(
                 imgui.ImVec2(mapRound.x1, mapRound.y1),
                 imgui.ImVec2(mapRound.x2, mapRound.y2), false)
-            fastmapRenderMap(drawList, scrollX, scrollY, windowPos, name)
-            fastmapGangzones(drawList, scrollX, scrollY, windowPos, name)
-            fastmapHorizon(drawList, windowPos, name, radiusPx)
+            mark.timed(name, 'tiles', fastmapRenderMap, drawList, scrollX, scrollY, windowPos, name)
+            mark.timed(name, 'gangzones', fastmapGangzones, drawList, scrollX, scrollY, windowPos, name)
+            mark.timed(name, 'horizon', fastmapHorizon, drawList, windowPos, name, radiusPx)
             drawList:PopClipRect()
 
             -- The GPS route goes over the tiles and the gangzones and under every
@@ -2584,7 +2672,7 @@ local function renderMap(name)
                 local b = mapRound.bands[i]
                 if b[3] > b[1] and b[4] > b[2] then
                     drawList:PushClipRect(imgui.ImVec2(b[1], b[2]), imgui.ImVec2(b[3], b[4]), false)
-                    gps().renderRouteLayer(drawList, scrollX, scrollY, windowPos, name)
+                    mark.timed(name, 'gpsRoute', gps().renderRouteLayer, drawList, scrollX, scrollY, windowPos, name)
                     drawList:PopClipRect()
                 end
             end
@@ -2599,7 +2687,7 @@ local function renderMap(name)
                 false)
             -- Blips-only has no radar disc: the frame is the disc here.
             if not blipsOnly then
-                drawMapFrame(drawList, name, borderSize)
+                mark.timed(name, 'border', drawMapFrame, drawList, name, borderSize)
             end
             drawList:PopClipRect()
 
@@ -2629,22 +2717,22 @@ local function renderMap(name)
             --                are navigating to is never buried. The game draws
             --                these FIRST (DrawBlips runs isSprite = false before
             --                isSprite = true); this is a deliberate inversion.
-            fastmapCompass(drawList, scrollX, scrollY, windowPos, name)
-            fastmapVehicles(drawList, scrollX, scrollY, windowPos, name)
-            fastmapIcons(drawList, scrollX, scrollY, windowPos, name)
-            fastmapPlayers(drawList, scrollX, scrollY, windowPos, name)
+            mark.timed(name, 'compass', fastmapCompass, drawList, scrollX, scrollY, windowPos, name)
+            mark.timed(name, 'vehicles', fastmapVehicles, drawList, scrollX, scrollY, windowPos, name)
+            mark.timed(name, 'icons', fastmapIcons, drawList, scrollX, scrollY, windowPos, name)
+            mark.timed(name, 'players', fastmapPlayers, drawList, scrollX, scrollY, windowPos, name)
             -- In a plane the game draws no player arrow on the radar; the
             -- horizon under the map stands in for it (DrawBlips skips it).
             if not (name == "MiniMap" and flyingPlane()) then
-                fastmapMainPlayer(drawList, mapX, mapY, scrollX, scrollY, windowPos, name)
+                mark.timed(name, 'mainPlayer', fastmapMainPlayer, drawList, mapX, mapY, scrollX, scrollY, windowPos, name)
             end
-            fastmapCoordBlips(drawList, scrollX, scrollY, windowPos, name)
-            fastmapCheckpoints(drawList, scrollX, scrollY, windowPos, name)
+            mark.timed(name, 'coordBlips', fastmapCoordBlips, drawList, scrollX, scrollY, windowPos, name)
+            mark.timed(name, 'checkpoints', fastmapCheckpoints, drawList, scrollX, scrollY, windowPos, name)
             -- Radar chrome last. The game draws it under the blips instead, but it
             -- can afford to: its altimeter sits outside the radar where nothing
             -- overlaps. Ours is inside the map, so it has to be on top to stay
             -- readable.
-            fastmapFlightControls(drawList, windowPos, name)
+            mark.timed(name, 'flightControls', fastmapFlightControls, drawList, windowPos, name)
             drawList:PopClipRect()
         end
 
@@ -2663,6 +2751,7 @@ local function renderMap(name)
     imgui.PopStyleVar()
     currentFrameInset = 0
     mapRound.shape = SHAPE_RECT
+    mark.orientCaching, mark.orient = false, nil
 end
 
 -- Public surface: only the entry-facing wiring points (the entry's

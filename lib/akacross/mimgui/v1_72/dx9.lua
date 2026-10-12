@@ -43,6 +43,13 @@ int __stdcall MultiByteToWideChar(UINT CodePage, unsigned long dwFlags, const ch
 ]]
 
 local ImplDX9 = {}
+-- Every texture this state made, so Abandon() can disarm their finalizers.
+local owned = setmetatable({}, {__mode = 'k'})
+local function own(tex)
+    tex = ffi.gc(tex, lib.ImGui_ImplDX9_ReleaseTexture)
+    owned[tex] = true
+    return tex
+end
 function ImplDX9.new(device, hwnd)
     -- ImGui_ImplDX9_Context* ImGui_ImplDX9_Init(LPDIRECT3DDEVICE9 device);
     local obj = {}
@@ -145,7 +152,7 @@ function ImplDX9:CreateTextureFromFile(path)
 		return nil
 	end
     -- void ImGui_ImplDX9_ReleaseTexture(LPDIRECT3DTEXTURE9 tex);
-    return ffi.gc(tex, lib.ImGui_ImplDX9_ReleaseTexture)
+    return own(tex)
 end
 
 function ImplDX9:CreateTextureFromFileInMemory(src, size)
@@ -158,12 +165,27 @@ function ImplDX9:CreateTextureFromFileInMemory(src, size)
 		return nil
 	end
     -- void ImGui_ImplDX9_ReleaseTexture(LPDIRECT3DTEXTURE9 tex);
-    return ffi.gc(tex, lib.ImGui_ImplDX9_ReleaseTexture)
+    return own(tex)
 end
 
 function ImplDX9:ReleaseTexture(tex)
+    owned[tex] = nil
     ffi.gc(tex, nil)
     lib.ImGui_ImplDX9_ReleaseTexture(tex)
+end
+
+--[[
+    Abandon(): the game is quitting. Disarms every finalizer that would
+    release a D3D object - the renderer context (its buffers and font
+    texture) and each texture this state made - so closing the Lua state
+    releases nothing. The process is ending; releasing into a device that
+    is being torn down crashed DXVK on exit (a reference count decremented
+    on freed memory, d3d9.dll+0x106E7D, 2026-10-10).
+]]
+function ImplDX9:Abandon()
+    for tex in pairs(owned) do ffi.gc(tex, nil) end
+    owned = setmetatable({}, {__mode = 'k'})
+    ffi.gc(self.d3dcontext, nil)
 end
 
 function ImplDX9:CreateFontsTexture()

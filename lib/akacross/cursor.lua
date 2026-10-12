@@ -75,7 +75,7 @@
     pointer is where it belongs; second-guessing that just fought with them.
 ]]
 
-local M = { _VERSION = '0.2.4' }
+local M = { _VERSION = '0.2.9' }  -- 0.2.9: lastInput() - when the last mouse or keyboard message arrived; 0.2.8: ownWanted() - our pointer or a lock, apart from a foreign one; 0.2.7: wanted() also while a window has input under someone else's pointer (chat, dialog); 0.2.6: wanted() is the pointer or a lock, not any request; 0.2.5: wanted()
 -- The default for this library's `log` option: the script's logger
 -- (akacross.log, level read from each line's words), or print without it.
 local DEFAULT_LOG do
@@ -471,6 +471,31 @@ end
 --- Recompute and apply everything. Called once per frame by the internal
 --- thread; safe (and cheap) to call again by hand for a zero-latency update
 --- right after something closes a batch of windows.
+--- wanted() -> true while this state actually shows the pointer or locks the
+--- player (as of the last update, after the guards). The pointer is shown
+--- through the mod's mimgui frame, so akacross.app keeps building one while
+--- this is true even with no window open - badge's move mode places the badge
+--- with its panel closed - and never holds a frame (window REFRESH) while it
+--- is: without a pointer nothing can be clicked, dragged or hovered.
+---
+--- NOT "any consumer requested": every visible window registers with input
+--- on by default, so that was true whenever a passive overlay was up - which
+--- kept every minimap and gauge rendering every frame (/perf, 2026-10-09).
+---
+--- But also true while a window keeps INPUT under a pointer that is somebody
+--- else's - chat, a dialog, the console, the scoreboard, SA-MP's own cursor
+--- (the CURSOR_ONLY guards). That is how VehicleStorage's buttons and radio's
+--- controls are clicked with chat open; 0.2.6 left it out, the windows held
+--- their frames and no click arrived (2026-10-10).
+local FOREIGN_POINTER = {'chatInput', 'dialog', 'console', 'scoreboard', 'sampCursor'}
+function M.wanted() return M._wanted == true end
+--- ownWanted() -> true while THIS state shows the pointer or locks the player:
+--- wanted() without the foreign-pointer case. akacross.app never holds a frame
+--- then; under somebody else's pointer it holds unless the pointer is over one
+--- of its windows (a pointer left up by another script, or a server textdraw
+--- UI, kept every overlay rendering every frame under 0.2.7).
+function M.ownWanted() return M._ownWanted == true end
+
 function M.update()
     if shuttingDown then return end
 
@@ -487,8 +512,12 @@ function M.update()
         end
     end
 
+    local foreignPointer = false
     if anyRequest then
         local gv = evaluateGuards()
+        for i = 1, #FOREIGN_POINTER do
+            if gv[FOREIGN_POINTER[i]] then foreignPointer = true; break end
+        end
         for i = 1, #order do
             local consumer = consumers[order[i]]
             if consumer then
@@ -524,6 +553,8 @@ function M.update()
     end
 
     counts.cursor, counts.input, counts.lock = nCursor, nInput, nLock
+    M._ownWanted = nCursor > 0 or nLock > 0
+    M._wanted = M._ownWanted or (nInput > 0 and foreignPointer)
     local wantCursor, wantInput, wantLock = nCursor > 0, nInput > 0, nLock > 0
 
     -- effective.cursor is read by the sampCursor guard (to tell its own
@@ -682,7 +713,16 @@ local focusHealMsgs = {
     [0x0207] = true, -- WM_MBUTTONDOWN
 }
 
+--- lastInput() -> os.clock() of the last mouse or keyboard message (0 before
+--- any). akacross.app holds an open menu's frame only once this is a moment
+--- old: a move, click, wheel or key renders at full rate again at once.
+M._lastInput = 0
+function M.lastInput() return M._lastInput end
+
 pcall(addEventHandler, 'onWindowMessage', function(msg, wparam)
+    if (msg >= 0x0100 and msg <= 0x0109) or (msg >= 0x0200 and msg <= 0x020E) then
+        M._lastInput = os.clock()   -- WM_KEYFIRST..WM_UNICHAR, WM_MOUSEFIRST..WM_MOUSEHWHEEL
+    end
     if msg == 0x0007 then     -- WM_SETFOCUS
         focused = true
     elseif msg == 0x0008 then -- WM_KILLFOCUS

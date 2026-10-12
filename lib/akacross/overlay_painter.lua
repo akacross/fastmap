@@ -1,6 +1,6 @@
 -- Resource ownership and replay. The host calls prepare BEFORE NewFrame;
 -- paint runs inside its otherwise empty mimgui frame.
-local M = {_VERSION = '0.3.0'}
+local M = {_VERSION = '0.3.1'}  -- 0.3.1: an unchanged frame reuses what was prepared
 function M.new(native, im, imgui)
     local backends = {native = native, imgui = im}
     local cache = {}
@@ -31,7 +31,24 @@ function M.new(native, im, imgui)
         return w
     end
 
+    --[[
+        The same list as last frame - overlay_queue hands back the SAME table
+        while no stream changed - is not prepared again: no argument copies,
+        no key strings, no new entries. im.prepare() still runs every frame,
+        and every 120th frame goes the long way with the width memo, so a face
+        re-baked at a corrected size under the same handle is still measured.
+    ]]
+    local lastIn, lastPrepared, lastWidths
+
     function p:prepare(commands)
+        if commands == lastIn and memoFrames + 1 < 120 then
+            memoFrames = memoFrames + 1
+            im.prepare()
+            return lastPrepared, lastWidths
+        end
+        -- a resource that failed to load is retried next frame, so a frame
+        -- that dropped a command is never reused
+        local omitted = false
         -- A native drawing call does not guarantee that its GPU work has
         -- committed before ImGui's next batch. Mixed frames use one compositor
         -- for ALL primitives. Native-only frames retain the native path.
@@ -82,7 +99,8 @@ function M.new(native, im, imgui)
                     end
                 end
             end
-            if args then prepared[#prepared + 1] = {backend = target, op = c.op, args = args} end
+            if args then prepared[#prepared + 1] = {backend = target, op = c.op, args = args}
+            else omitted = true end
         end
         for key, r in pairs(cache) do
             if not used[key] then
@@ -94,6 +112,8 @@ function M.new(native, im, imgui)
             end
         end
         im.prepare()
+        if omitted then lastIn = nil
+        else lastIn, lastPrepared, lastWidths = commands, prepared, widths end
         return prepared, widths
     end
 
@@ -117,6 +137,7 @@ function M.new(native, im, imgui)
             end
             cache[key] = nil
         end
+        lastIn, lastPrepared, lastWidths = nil, nil, nil   -- its handles are gone
         widthMemo, memoSize = {}, 0
     end
     return p

@@ -1,8 +1,13 @@
+-- SPDX-License-Identifier: GPL-3.0-or-later
 script_name("fastmap")
 script_description("Full-screen world map, minimap and a path-node GPS router.")
-script_version("0.2.2")
+script_version("0.2.3")
 script_authors("akacross")
-script_url("https://akacross.net/")
+script_url("https://gitlab.com/akacross/fastmap")
+
+-- Profiler first (akacross.perf): it has to see every wait() and event handler
+-- this script registers. Inert until /perf turns it on for every mod at once.
+do local ok, perf = pcall(require, 'akacross.perf'); if ok then perf.setup{env = getfenv(1)} end end
 
 --[[
     fastmap - the FastMap/MiniMap overlay and the GPS router, extracted from
@@ -28,6 +33,9 @@ local thisScriptRef = thisScript()
 local scriptName    = thisScriptRef.name
 local scriptVersion = thisScriptRef.version
 local shortName     = "fm"
+local MOD_ID        = 'fastmap'
+local REPO_URL      = 'https://gitlab.com/akacross/fastmap'
+local RELEASE_REF   = 'v' .. scriptVersion
 
 -- Exit gate. Set true in onScriptTerminate so the OnFrame draw callback stops
 -- before the D3D teardown. docs/CRASH_ANALYSIS.md step 0 (the #7/#8/#9 family):
@@ -53,14 +61,20 @@ local DEPENDENCIES = {
     {name = 'akacross.scale',     var = 'scaleM'},
     {name = 'akacross.config',    var = 'configM'},
     {name = 'akacross.window',    var = 'windowM'},
+    {name = 'akacross.app',       var = 'appM'},
+    {name = 'akacross.updater',       var = 'updaterM'},   -- the release flow (UI-free)
+    {name = 'akacross.update_ui',     var = 'updateUiM'},   -- its banner, section and window
+    {name = 'akacross.style',     var = 'styleM'},
+    {name = 'akacross.ui',        var = 'uiM'},
     {name = 'akacross.cursor',    var = 'cursorM'},
     {name = 'akacross.notifications', var = 'notification'},
     {name = 'akacross.log', var = 'logM'},
-    {name = 'akacross.keybinds',  var = 'keybindsM'},   -- the rebind editor, shared with driving
+    {name = 'akacross.commands', var = 'cmdM'},   -- chat commands, handed back on terminate
+    {name = 'akacross.hotkeys',   var = 'hotkeysM'},    -- the bind set (editor: akacross.keybinds)
     {name = 'akacross.imgui_funcs', var = 'imgui_funcs'},
     {name = 'akacross.font_atlas',  var = 'fontAtlasM'},
     {name = 'akacross.player',      var = 'playerM'},
-    {name = 'akacross.claims',    var = 'claimsM', required = false},
+    {name = 'akacross.claims',    var = 'claimsM'},
     {name = 'fAwesome5',          var = 'fa', required = false},
 }
 
@@ -139,7 +153,6 @@ local ASSETS = {
     },
 }
 
-local LIB_URL = 'https://gitlab.com/akacross/fastmap/-/raw/main/lib/'
 local OWN_FILES = {
     'akacross/claims.lua', 'akacross/colors.lua', 'akacross/config.lua', 'akacross/carbJsonConfig.lua',
     'akacross/cursor.lua', 'akacross/deps.lua', 'akacross/gangzones.lua', 'akacross/hash.lua', 'akacross/functions.lua',
@@ -154,40 +167,28 @@ local OWN_FILES = {
     'fastmap/gps/astar.lua', 'fastmap/gps/config.lua', 'fastmap/gps/init.lua',
     'fastmap/gps/nodes.lua', 'fastmap/gps/poi.lua', 'fastmap/gps/render_map.lua',
     'fastmap/gps/route.lua',
+    'akacross/draw.lua', 'akacross/draw_imgui.lua', 'akacross/overlay_toasts.lua',
+    'akacross/render.lua',
+    'akacross/app.lua',
+    'akacross/update_ui.lua', 'akacross/updater.lua',
+    'akacross/commands.lua',
+    'akacross/perf.lua', 'akacross/perf_host.lua',   -- /perf, every mod at once
 }
 
---[[
-    SELF-HEAL, and why it runs before a single require().
+-- ---------------------------------------------------------------------------
+-- Bootstrap (BOOT-2/3): the same bytes in every mod - only the identity locals
+-- (MOD_ID, REPO_URL, RELEASE_REF), DEPENDENCIES and OWN_FILES above it differ.
+-- lib/akacross/test/entry_check.lua fails any entry whose copy has drifted.
+-- ---------------------------------------------------------------------------
 
-    An install missing part of lib/ used to be terminal: deps.load() named the
-    modules it could not find and the mod refused to start, with no way back
-    except unpacking the archive again. That is the exact failure a partial
-    extraction produces - drop in the entry, miss lib/akacross, and every shared
-    module is gone.
+-- Pinned to THIS release's tag, never a branch. A repair restores the bytes the
+-- installed version shipped; fetching a missing file from main would install
+-- newer code nobody asked for, which is an update - and updates are offered,
+-- never pushed.
+local LIB_URL = REPO_URL .. '/-/raw/' .. RELEASE_REF .. '/lib/'
 
-    So: check the files first, fetch what is absent, reload once.
-
-    Order matters. This runs BEFORE require() of anything, because the point is
-    to repair the very files require() is about to look for. It uses nothing but
-    MoonLoader natives for the same reason - reaching for akacross.deps here
-    would make the healer depend on a file it exists to restore.
-
-    Reload rather than continue: the entry builds its config tables, window
-    descriptors and keybinds at load time, so there is no seam to resume from
-    once files arrive. A clean restart of the script is simpler than a partial
-    one, and MoonLoader gives us exactly that.
-
-    LOOP GUARD. A reload after a download that did not actually fix anything
-    would loop forever - a 404, a dead network, a read-only lib/. The marker
-    file records what was attempted; if the same files are still missing on the
-    next pass, the mod reports and stays down instead of cycling.
-]]
--- BOOTSTRAP: fetch the healer itself, if the healer is what is missing.
--- deps.selfHeal repairs lib/, and it lives in lib/akacross/deps.lua, so it is
--- the one file it cannot restore - and it is exactly the file a partial
--- extraction drops. This native-only stage then reloads. It is the only
--- part that cannot be shared, because it is what makes the shared thing
--- loadable. See lib/akacross/deps.lua.
+-- Stage zero: fetch deps.lua itself when it is the file that is missing or too
+-- old to run deps.prepare. Natives only - it repairs the thing it would import.
 local function bootstrapDeps()
     if type(lua_thread) ~= 'table' or type(downloadUrlToFile) ~= 'function' then
         return false
@@ -196,12 +197,11 @@ local function bootstrapDeps()
     local probe = io.open(path, 'rb')
     local text = probe and probe:read('*a') or ''
     if probe then probe:close() end
-    -- Present AND able to run the shared entry startup (deps 0.8.0 `prepare`). An
-    -- older copy is replaced at most once per script version: the marker stops
-    -- a branch still serving the old file from being refetched every launch.
     if text:find('function deps.prepare', 1, true) then return false end
     if #text > 0 then
-        local markerDir = getWorkingDirectory() .. '\\config\\fastmap'
+        -- an old copy is replaced at most once per version: a tag still
+        -- serving it must not be refetched every launch
+        local markerDir = getWorkingDirectory() .. '\\config\\' .. MOD_ID
         local mf = io.open(markerDir .. '\\.depsboot', 'rb')
         local seen = mf and mf:read('*a')
         if mf then mf:close() end
@@ -211,17 +211,15 @@ local function bootstrapDeps()
         if mf then mf:write(scriptVersion); mf:close() end
     end
 
-    print('[' .. 'FM' .. '] lib/akacross/deps.lua is ' .. (#text > 0 and 'too old' or 'missing') .. ' - fetching it, then repairing the rest')
+    print('[' .. shortName:upper() .. '] lib/akacross/deps.lua is ' .. (#text > 0 and 'too old' or 'missing') .. ' - fetching it, then repairing the rest')
     createDirectory(getWorkingDirectory() .. '\\lib')
     createDirectory(getWorkingDirectory() .. '\\lib\\akacross')
     local staging = path .. '.new'
     os.remove(staging)
     downloadUrlToFile(LIB_URL .. 'akacross/deps.lua', staging, function(_, status)
-        -- Reload rather than continue: everything below this point has already
-        -- decided what deps is.
         if status == 6 then
             lua_thread.create(function()
-                wait(750)   -- settle: status 6 fires before the handle closes
+                wait(750)   -- status 6 fires before the handle closes
                 if not loadfile(staging) then os.remove(staging) return end
                 os.remove(path)
                 if not os.rename(staging, path) then
@@ -244,44 +242,49 @@ if bootstrapDeps() then
     return
 end
 
---[[
-    Everything after the stage-zero fetch is shared by deps.prepare. Only the
-    release data remains here: dependencies, URLs, paths, version and reload.
-]]
+-- Everything after stage zero is deps.prepare: sync against this release's
+-- manifest (fetched once when absent), self-heal missing files, then load
+-- DEPENDENCIES in order. `repairing` means a download is under way and the
+-- script reloads when it lands, so this instance parks.
 local okDeps, deps = pcall(require, 'akacross.deps')
 if not (okDeps and type(deps) == 'table' and deps.prepare) then
-    print('[FM] cannot start - lib/akacross/deps.lua is unavailable')
+    print('[' .. shortName:upper() .. '] cannot start - lib/akacross/deps.lua is unavailable')
     return
 end
 local modules, depReport, repairing = deps.prepare{
-    label        = 'FM',
-    mod          = 'fastmap',
+    label        = shortName:upper(),
+    mod          = MOD_ID,
     version      = scriptVersion,
-    manifestUrls = {
-        'https://gitlab.com/akacross/fastmap/-/raw/main/lib/fastmap/manifest.lua',
-        'https://gitlab.com/akacross/fastmap/-/raw/v' .. scriptVersion .. '/lib/fastmap/manifest.lua',
+    manifestUrls = {   -- this version's manifest only; deps rejects any other version
+        LIB_URL .. MOD_ID .. '/manifest.lua',
     },
     files        = OWN_FILES,
     baseUrl      = LIB_URL,
-    markerDir    = getWorkingDirectory() .. '\\config\\fastmap',
-    reinstallUrl = 'https://gitlab.com/akacross/fastmap/-/releases',
+    markerDir    = getWorkingDirectory() .. '\\config\\' .. MOD_ID,
+    reinstallUrl = REPO_URL .. '/-/releases',
     reload       = function() thisScriptRef:reload() end,
     dependencies = DEPENDENCIES,
 }
 if repairing then
-    -- Downloading. Park this instance; the reload above starts a clean one.
     function main() wait(-1) end
     return
 end
+-- deps.load has already printed what is missing and installed a main() that
+-- repeats it in chat; a module cannot abort the chunk that required it.
 if not depReport.ok then return end
 
 local imgui       = modules.imgui
 local scaleM      = modules.scaleM
 local configM     = modules.configM
 local windowM     = modules.windowM
+local appM        = modules.appM
+local updaterM   = modules.updaterM
+local updateUiM  = modules.updateUiM
+local styleM      = modules.styleM
+local uiM         = modules.uiM
 local cursorM     = modules.cursorM
 local notification = modules.notification
-local keybindsM   = modules.keybindsM
+local hotkeysM    = modules.hotkeysM
 local fontAtlasM  = modules.fontAtlasM
 local playerM     = modules.playerM
 local claimsM     = modules.claimsM
@@ -291,6 +294,7 @@ local fa          = modules.fa
 -- The script's logger (akacross.log): errors and warnings to moonloader.log,
 -- info and above to logs\akacross.log as well, shared with the other mods.
 local logM = modules.logM
+local cmdM = modules.cmdM
 local log = logM.setup{name = scriptName}
 imgui_funcs       = modules.imgui_funcs  -- global: fastmap.lua reads it directly
 colors            = modules.colors       -- global: fastmap.lua calls colors.convertColor
@@ -325,14 +329,11 @@ local new = imgui.new
     autobind's accent is a USER SETTING - the shared module owns the role split,
     not the hue.
 
-    TITLEBAR_FILL is the second argument. window 0.3.0's default onTitleBar lets
-    the bar fill default to the ACTIVE ACCENT, which renders as a solid cyan
-    strip; the look this matches puts the dark panel colour there and keeps the
-    accent for things that are actually live.
+    The title bar is the dark panel colour (#1A2029, akacross.app's default)
+    with the accent kept for things that are actually live.
 ]]
 local ACCENT = {0x3A / 255, 0xCF / 255, 0xDE / 255}          -- autofps cyan #3ACFDE
 local ACCENT_DIM = {0x1C / 255, 0x6E / 255, 0x78 / 255}      -- the resting fill, #1C6E78
-local TITLEBAR_FILL = imgui.ImVec4(0x1A / 255, 0x20 / 255, 0x29 / 255, 1.0)  -- #1A2029
 
 -- akacross.functions does setfenv(1, extra_funcs), so everything that LOOKS
 -- like a global definition in that file (keycheck, PressTypes, getZoneName,
@@ -661,6 +662,11 @@ FastMap = {
     -- it to the UI slider meant making the settings text readable also moved
     -- and resized the thing you were reading it next to.
     MiniMapScale = new.float[1](1.0),
+    -- Redraw at the monitor's refresh rate: the mini map instead of a fixed
+    -- 60 Hz (menu.MiniMap.refresh), the full map while it sits open instead
+    -- of 30 (menu.FastMap.idle). Off by default: it costs frame time on a
+    -- fast screen, for smoothness only a fast screen shows.
+    MatchRefresh = new.bool(false),
 
     -- separate border-frame colors for the two map windows (editable in the
     -- Fast Map settings tab); default to the theme accent.
@@ -797,11 +803,16 @@ Keybinds = {
     MiniMapZoom = {Toggle = new.bool(true), Keys = {VK_Z}, Types = {'KeyPressed'}},
 }
 
--- Captured here, before any config machinery has touched the table: the clear
--- hook empties these lists before cjc snapshots them, so cjc's own "default" for
--- a bind is no keys at all, and Reset to defaults would unbind the map key
--- instead of restoring it. See akacross.keybinds for the full explanation.
-local KEYBIND_DEFAULTS = keybindsM.captureDefaults(Keybinds)
+local KEYBIND_ROWS = {
+    {key = 'FastMap', label = 'Open Fast Map', trigger = 'KeyPressed',
+     desc = 'Defaults to M. Hold or toggle - see the mode below.'},
+    {key = 'GpsWaypoint', label = 'Route To Waypoint', trigger = 'KeyPressed',
+     desc = 'Routes to the map waypoint in one press. Defaults to ALT + N.'},
+    {key = 'GpsClear', label = 'Clear Route', trigger = 'KeyPressed',
+     desc = 'Drops the active route. Defaults to ALT + J.'},
+    {key = 'MiniMapZoom', label = 'Mini Map Zoom', trigger = 'KeyPressed',
+     desc = 'Steps the mini map through its three zoom presets (Mini Map tab). Defaults to Z.'},
+}
 
 -- ---------------------------------------------------------------------------
 -- Window descriptors
@@ -854,18 +865,16 @@ menu = {
             return windowM.LAYER_BOTTOM
         end,
         --[[
-            Movable only while the settings menu is open - the edit-mode
-            pattern autobind's HUD elements already use.
-
-            It is the settings menu and nothing else. The full map being up is
-            not a licence to drag: that is the case the gate exists for, since
-            the minimap sits over the map there and would otherwise be one
-            stray click from being shoved across the screen while you are
-            reading it. Closing the menu ends any drag in progress.
+            Moved and resized only while the layout is edited (akacross.window
+            layout edit: Interface tab > Edit layout / Edit all mods, /layout),
+            never by a stray click - the full map being up is the case that
+            gate exists for, since the minimap sits over the map there. The
+            wheel sets the Mini map scale (resize, attached below with the
+            size callback).
         ]]
-        dragging = function() return Windows.states.Settings[0] end,
-        -- With the menu open, grabbable on its own box even though another
-        -- window is under the cursor; see akacross.window's _overlayGrabbable.
+        movable = true, label = 'Mini map',
+        -- While editing, grabbable on its own box even though another window
+        -- is under the cursor; see akacross.window's _overlayGrabbable.
         dragOverWindows = true,
     }),
 }
@@ -955,6 +964,12 @@ radarM.setLog(log)
 local gpsM      = require('fastmap.gps')
 local settingsM = require('fastmap.settings')
 
+-- The bind set (akacross.hotkeys): made before the config loads, so it holds
+-- the shipped chords; `menu` adds the bindable Menu key (unbound). The map
+-- key's hold/toggle mode is drawn under the rows.
+local bindSet = hotkeysM.set{binds = Keybinds, rows = KEYBIND_ROWS, menu = Windows.states.Settings, log = log,
+    extras = function() settingsM.renderMapKeyMode(FastMap) end}
+
 -- textures.lua kept these as globals because fastmap.lua indexes
 -- imguiTextures directly, exactly as it did under autobind.
 waitAndLoadTexture = texturesM.want
@@ -999,36 +1014,68 @@ end
 local seedMiniMapIconSizes = false
 
 -- register() must see the defaults: cjc snapshots them for reset on first load
+-- The release (akacross.updater): the offer-only update flow every mod shares -
+-- the check, the offer, /fastmap update, the update window, the "updated from X"
+-- notice. Its state is config/fastmap/update.json; the UI half is akacross.update_ui.
+-- The in-game changelog (META-4), newest first: /fastmap version and the
+-- "updated to" notice read it. Player-facing lines only.
+local CHANGELOG = {
+    ["0.2.3"] = {
+        "A republished map image replaces your old copy instead of being skipped because a file is already there.",
+        "A missing or damaged file is repaired from this version's own copy, never a newer one.",
+        "Notifications use the akacross font from the first frame.",
+        "Settings save themselves two seconds after you stop changing them, and when the game closes.",
+        "A Menu key you can bind to open this window (unbound by default).",
+        "Updates are offered, never installed on their own: Interface tab > Updates shows what an update would download, and /fastmap update installs it. Checking at startup is off by default.",
+        "Map detail tiles stream through one background reader instead of a new one per tile, which could run the game out of memory and crash it about half a minute after joining.",
+        "The full map redraws 30 times a second while you just leave it open, and every frame while you use it.",
+        "Menus and on-screen panels redraw only when something changes or you use them, which leaves more frames for the game; /perf shows what every akacross mod costs per frame.",
+        "A key you have just bound no longer fires on the same press that bound it.",
+        "Closing the game no longer releases graphics objects into a device that is shutting down (a crash on exit).",
+        "The mini map moves and resizes only while you edit the layout (Interface tab > Edit layout for this mod, Edit all mods for every mod at once, or /layout): drag to move, scroll over it to resize, Escape or Done to finish. Opening the settings window no longer makes it movable.",
+        "While the settings window is open or you edit the layout, the mini map shows even when it is switched off or the radar is hidden, so you can place it.",
+        "Match Refresh Rate (Full Map or Mini Map tab, off by default): the mini map, and the full map while it sits open, redraw at your monitor's refresh rate instead of 60 and 30 times a second, so on a faster screen they move as smoothly as the world, for a little frame time.",
+        "/fastmap version shows this list.",
+    },
+}
+
+local release = updaterM.release{
+    changeLog = CHANGELOG,
+    label = 'FastMap', mod = MOD_ID, repo = REPO_URL, version = scriptVersion,
+    scriptPath = thisScriptRef.path, command = '/fastmap', log = log,
+    say = function(t) formattedAddChatMessage(t) end,
+    toast = function(text, kind) notification.Notification(scriptName, text, kind or 'info', 8.0) end,
+    reload = function() thisScriptRef:reload() end,
+}
+
 local cfg = configM.open('fastmap')
     :register('fastmap', FastMap, {
+        schema = {version = 1},
         clear = function(_, raw)
             seedMiniMapIconSizes = raw:find('"IconSizes"', 1, true) ~= nil
                 and raw:find('"MiniMapIconSizes"', 1, true) == nil
         end
     })
-    :register('gps', Gps)
-    :register('style', Style)
-    :register('settings', Settings)
-    :register('windows', Windows)
+    :register('gps', Gps, {schema = {version = 1}})
+    :register('style', Style, {schema = {version = 1}})
+    :register('settings', Settings, {schema = {version = 1, ranges = {uiScale = {0.5, 2.0}}}})
+    :register('windows', Windows, {schema = {version = 1}})
     :register('keybinds', Keybinds, {
+        schema = {version = 1},
         -- Clear ONLY the binds the file will restore. Wiping all of them
         -- means any bind added in a later version - one the saved file has
         -- never heard of - loads with no keys at all.
-        clear = keybindsM.clearSaved,
+        clear = hotkeysM.clearSaved,
     })
 
 migrateFromAutobind()
+release:register(cfg)   -- config/fastmap/update.json
 cfg:load()
+cfg:autosave{quiet = 2000}
 
--- Same first-build damage `driving` carries: a clear hook that wiped every bind
--- before the file existed, saved the emptied table, and reloaded it forever.
--- fastmap's own file survived, but an install from that build would have a dead
--- map key with nothing to hint why.
-if keybindsM.noneBound(Keybinds) then
-    keybindsM.restoreDefaults(Keybinds, KEYBIND_DEFAULTS)
-    cfg:save('keybinds')
-    log.warn("every keybind was empty (first-build config); restored the defaults")
-end
+-- A file in which every bind is empty (the first build's clear hook wrote one)
+-- gets the shipped chords back; see akacross.hotkeys.
+bindSet:repair(cfg, 'keybinds')
 
 if seedMiniMapIconSizes then
     for _, k in ipairs(ICON_SIZE_KEYS) do
@@ -1167,19 +1214,10 @@ tilesM.setup{
 -- ---------------------------------------------------------------------------
 -- Ownership
 -- ---------------------------------------------------------------------------
-local function owns(what)
-    if not claimsM then return true end
-    return claimsM.owns(what)
-end
-
-if claimsM then
-    claimsM.setup{script = scriptName, supersedes = {'autobind'}}
-    claimsM.claim('map.render', 'gps.route', 'keybind.map')
-    local taken = claimsM.deferring('map.render')
-    if taken then
-        log.info("%s owns map.render; standing down", taken)
-    end
-end
+-- The claim set (akacross.claims): supersedes autobind's copy, refreshed by
+-- the main loop, handed back on unload. Logs who it stands down for.
+local claimSet = claimsM.join{script = scriptName, supersedes = {'autobind'},
+    claims = {'map.render', 'gps.route', 'keybind.map'}, log = log}
 
 -- ---------------------------------------------------------------------------
 -- Fonts
@@ -1217,20 +1255,8 @@ end
 refreshMapOverlayFactor()
 scaleM.onRebuild(refreshMapOverlayFactor)
 
-fontData = {
-    x2large   = {base = 18.0, size = new.float(scaleM.font(18.0)), ptr = nil},
-    mapOverlay= {base = MAP_OVERLAY_GLYPH_PX, size = new.float(MAP_OVERLAY_GLYPH_PX), ptr = nil},
-}
+local app   -- akacross.app, made below: compassFontPath falls back to its font
 
-local fontPaths = { Files.samsungSans, Files.trebucbd }
-local fontDefaultPath
-
---[[
-    The compass letters' face: the Compass tab's pick when the font list vouches
-    for it, else the mod's own face. Only a LISTED family is baked - a symbol
-    font typed into the picker bakes a face with no glyphs, and AddText on that
-    dereferences a null (akacross.ui.fontCombo has the story).
-]]
 local fontsM = require('akacross.fonts')
 local function compassFontPath()
     local family = Style.CompassFont
@@ -1238,108 +1264,39 @@ local function compassFontPath()
         local path = fontsM.resolve(family, 0)
         if path and doesFileExist(path) then return path end
     end
-    return fontDefaultPath
+    return app.fontPath
 end
-local windows   -- forward declaration: commitUIScale runs before the registry exists
 
 --[[
-    Re-bake the atlas at the current factor. Mirrors autobind's
-    rebuildFontAtlas, including the ordering that matters: release the D3D
-    texture BEFORE building the new one, or the DX9 backend faults.
-
-    MUST run on the render thread, and specifically in the OnFrame BEFORE-frame
-    hook - doing it inside the draw callback tears the font out from under the
-    frame ImGui is already building.
+    The UI half every mod shares (akacross.app): the menu face with icons is
+    Fonts[0], then x2large (icons too) and the map-overlay face in the compass
+    font, re-baked together on every scale commit. `fontData` stays the global
+    the map modules read.
 ]]
-local fontAtlas = fontAtlasM.new{
-    imgui = imgui,
-    scale = scaleM,
-    label = shortName:upper(),
-    ready = function() return fontDefaultPath ~= nil end,
-    build = function(fonts)
-        fontData.x2large.size[0] = scaleM.font(fontData.x2large.base)
-        fontData.x2large.ptr = fonts:AddFontFromFileTTF(fontDefaultPath, fontData.x2large.size[0])
-        fontData.mapOverlay.size[0] = mapOverlayFontPx()
-        fontData.mapOverlay.ptr = fonts:AddFontFromFileTTF(compassFontPath(), fontData.mapOverlay.size[0])
-        if fa then
-            imgui_funcs.loadFontIcons(true, fontData.x2large.size[0], fa.min_range, fa.max_range, Files.fawesome5)
-        end
+app = appM.new{
+    imgui = imgui, scale = scaleM, style = styleM, window = windowM, cursor = cursorM,
+    notification = notification, fontAtlas = fontAtlasM, icons = uiM, imguiF = imgui_funcs,
+    name = scriptName, label = shortName:upper(), log = log,
+    alive = function() return not terminating end,
+    accent = ACCENT, accentDim = ACCENT_DIM, uiScale = Settings.uiScale,
+    screenRes = screenRes, mousePos = mousePos,   -- the GLOBAL the map modules pan with
+    fonts = {
+        paths = {Files.samsungSans, Files.trebucbd},
+        faces = {
+            {name = 'menu', icons = true},
+            {name = 'x2large', size = 18.0, icons = true},
+            {name = 'mapOverlay', size = mapOverlayFontPx, path = compassFontPath},
+        },
+    },
+    -- base map + icons are always wanted (the MiniMap is on by default); mapHD
+    -- is requested by fastmap when the HD toggle is on
+    onInit = function()
+        texturesM.want("map")
+        texturesM.want("mapIcons")
     end,
 }
-
-local function rebuildFontAtlas()
-    return fontAtlas:rebuild()
-end
-
-uiScaleDirty = false
-function commitUIScale()
-    scaleM.recompute(Settings.uiScale[0])
-    rebuildFontAtlas()
-    pcall(function() require('akacross.style').apply(ACCENT, ACCENT_DIM) end)
-    if windows then windows:buildSizes() end
-end
-
-imgui.OnInitialize(function()
-    imgui.GetIO().IniFilename = nil
-
-    --[[
-        Seed the scale, fold in the OS DPI, THEN record what the atlas is about
-        to bake at. The order is the whole point.
-
-        This used to record fontBakedFactor before setDpi and then set
-        FontGlobalScale = get()/baked = DPI, on the theory (autobind's, where it
-        is correct) that the atlas was baked at the pre-DPI factor and DPI could
-        be expressed as a multiplier instead of a re-bake. It is not correct
-        here: the bake happens a few lines below, through scaleM.font(), which
-        reads the factor AFTER the DPI fold. So DPI landed twice - once in the
-        baked pixel size and once in FontGlobalScale - and every glyph came up
-        DPI-times too large at boot.
-
-        It was invisible on a 100% display (DPI 1.0 makes the bug a no-op) and
-        it healed itself the moment you pressed Apply, because rebuildFontAtlas
-        does this correctly: bake at the current factor, FontGlobalScale = 1.
-        That is exactly the reported "boot, hit Apply, the whole UI jumps".
-
-        Baking at the true factor is also the better of the two options - a
-        glyph rasterised at its display size instead of upscaled from a smaller
-        one - and it makes the boot state identical to the post-Apply state,
-        which is what stops the jump.
-    ]]
-    scaleM.recompute(Settings.uiScale[0])
-    local okDpi, d = pcall(function() return imgui.GetDpiScale() end)
-    scaleM.setDpi(okDpi and d or 1.0)
-    fontAtlas:seed()
-    -- Explicit, not inherited: mimgui's own init sets FontGlobalScale to the
-    -- DPI scale under scaling modes 1 and 2 (lib/mimgui/init.lua:103). Leaving
-    -- that in place is what made the double-apply possible in the first place.
-    imgui.GetIO().FontGlobalScale = 1.0
-
-    fontDefaultPath = fontAtlasM.firstExisting(fontPaths)
-    if fontDefaultPath then
-        fontData.x2large.size[0] = scaleM.font(fontData.x2large.base)
-        fontData.x2large.ptr = imgui.GetIO().Fonts
-            :AddFontFromFileTTF(fontDefaultPath, fontData.x2large.size[0])
-        fontData.mapOverlay.size[0] = mapOverlayFontPx()
-        fontData.mapOverlay.ptr = imgui.GetIO().Fonts
-            :AddFontFromFileTTF(compassFontPath(), fontData.mapOverlay.size[0])
-        if fa then
-            imgui_funcs.loadFontIcons(true, fontData.x2large.size[0], fa.min_range, fa.max_range, Files.fawesome5)
-        end
-    else
-        log.warn("no usable font found; labels will not draw")
-    end
-
-    -- The theme. Every metric in it is in scaled pixels, so it is re-applied
-    -- from commitUIScale too rather than baked once at the startup factor.
-    require('akacross.style').apply(ACCENT, ACCENT_DIM)
-
-    -- base map + icons are always wanted (the MiniMap is on by default); mapHD
-    -- is requested by fastmap when the HD toggle is on. The gate has already
-    -- been opened for whatever is on disk (checkAssets ran at load), so these
-    -- start reading immediately rather than sitting in the queue.
-    texturesM.want("map")
-    texturesM.want("mapIcons")
-end)
+local windows = app.windows
+fontData = app.fonts
 
 -- ---------------------------------------------------------------------------
 -- Windows
@@ -1352,27 +1309,6 @@ end)
 --
 -- One vector, handed to the registry by reference, updated once per frame.
 local noBackground = imgui.ImVec4(0, 0, 0, 0)
-
-windows = windowM.new{
-    screenRes = screenRes,
-    mousePos = mousePos,
-    -- The registry's own bar, with the fill passed in - see TITLEBAR_FILL above.
-    -- Overlays never reach this: the registry only calls the hook for windows
-    -- whose `overlay` flag is false.
-    onTitleBar = function(name, title)
-        local e = windows and windows:get(name)
-        if not e then return end
-        local h = e.titlebarHeight and e.titlebarHeight[0]
-        require('akacross.style').titleBar{
-            title = title,
-            color = TITLEBAR_FILL,
-            -- the number the drag zone uses, so what you can see and what you
-            -- can grab stay one rectangle
-            scaledHeight = (h and h > 0) and h or nil,
-            onClose = function() e.open[0] = false end,
-        }
-    end,
-}
 
 --[[
     The overlay visibility guard, carried over from autobind's
@@ -1394,7 +1330,7 @@ local function overlaysAllowed()
 end
 
 local function mapVisible()
-    return owns('map.render') and FastMap.Enable[0] and overlaysAllowed()
+    return claimSet:owns('map.render') and FastMap.Enable[0] and overlaysAllowed()
 end
 
 menu.FastMap.conditions = function() return mapVisible() end
@@ -1469,9 +1405,20 @@ menu.FastMap.onClose = function() centerPlayerOnMap[0] = false end
     they are per-frame looks, drawn by the map itself, not reasons to close
     the window.
 ]]
+--[[
+    And shown anyway while it is being placed - the settings window open or
+    the layout edited - switched off or with the radar hidden (indoors it is
+    the disc and blips the radar would show there), so there is always one to
+    put where it belongs. Not when another copy owns the map, and not over the
+    chat, a dialog or the scoreboard (overlaysAllowed).
+]]
+local function placingMiniMap()
+    return Windows.states.Settings[0] or windowM.editing()
+end
 menu.MiniMap.conditions = function()
-    return owns('map.render') and FastMap.MiniMapEnable[0] and overlaysAllowed()
-        and radarM.hiddenReason() == nil
+    if not (claimSet:owns('map.render') and overlaysAllowed()) then return false end
+    if placingMiniMap() then return true end
+    return FastMap.MiniMapEnable[0] and radarM.hiddenReason() == nil
 end
 --- Resolution factor x the mini map's own scale. NOT scaleM.i(), which folds
 --- in the UI slider and the DPI - see MiniMapScale.
@@ -1493,6 +1440,27 @@ menu.MiniMap.style = function(p)
     p:varFloat(imgui.StyleVar.Alpha, radarM.alpha())
 end
 menu.MiniMap.draw = function() fastmapM.renderMap("MiniMap") end
+--[[
+    Redrawn 60 times a second while nothing interacts with it (akacross.window
+    REFRESH); the overlay host shows the last frame in between. With Match
+    refresh rate on (Mini Map tab, off by default) it follows the monitor
+    instead (displayHz): on a 144 Hz screen a fixed 60 moves the map 60 times a
+    second while the world around it moves 144, a judder when driving or
+    turning, and at the screen's rate every frame it shows has a fresh map
+    while a game running faster than the screen (300+ fps) still does not
+    redraw it for frames nobody sees. About 0.5 ms a draw in /perf, so ~0.15 ms
+    a frame more at 144 Hz - which is why it is a choice.
+]]
+local MINIMAP_HZ, FULLMAP_IDLE_HZ = 60, 30
+menu.MiniMap.refresh = function()
+    return FastMap.MatchRefresh[0] and windowM.displayHz() or MINIMAP_HZ
+end
+-- the full map is a menu: drawn every frame while used, and 30 times a second
+-- while it just sits open (akacross.window IDLE) - players and cars keep
+-- moving, at the monitor's rate with Match Refresh Rate on
+menu.FastMap.idle = function()
+    return FastMap.MatchRefresh[0] and windowM.displayHz() or FULLMAP_IDLE_HZ
+end
 
 windows:add('FastMap', menu.FastMap)
        :add('MiniMap', menu.MiniMap)
@@ -1523,7 +1491,6 @@ windows:add('FastMap', menu.FastMap)
     Every string is cached on the value that decides it. style.card calls these
     once per frame.
 ]]
-local styleM = require('akacross.style')
 
 local cardCache = {onFor = nil, on = '', miniFor = nil, mini = '', statusFor = nil, status = ''}
 
@@ -1550,7 +1517,7 @@ end
 --- The most disabling reason wins. Missing atlases come FIRST because they are
 --- the only one the user cannot fix from this window.
 local function cardStatus()
-    local taken = claimsM and claimsM.deferring('map.render') or nil
+    local taken = claimSet:deferring('map.render')
     local haveMap = safeToCreateTextures.map[0]
     local haveIcons = safeToCreateTextures.mapIcons[0]
     local key = taken
@@ -1599,16 +1566,6 @@ local CARD = {
 local SETTINGS_DESIGN = {w = 760, h = 553}
 local FOOTER_H = 34   -- design px reserved below the tab bodies
 
-local KEYBIND_ROWS = {
-    {key = 'FastMap', label = 'Open Fast Map', trigger = 'KeyPressed',
-     desc = 'Defaults to M. Hold or toggle - see the mode below.'},
-    {key = 'GpsWaypoint', label = 'Route To Waypoint', trigger = 'KeyPressed',
-     desc = 'Routes to the map waypoint in one press. Defaults to ALT + N.'},
-    {key = 'GpsClear', label = 'Clear Route', trigger = 'KeyPressed',
-     desc = 'Drops the active route. Defaults to ALT + J.'},
-    {key = 'MiniMapZoom', label = 'Mini Map Zoom', trigger = 'KeyPressed',
-     desc = 'Steps the mini map through its three zoom presets (Mini Map tab). Defaults to Z.'},
-}
 
 --- Height for a tab body: measured, never guessed. akacross.style owns the
 --- rule now - this was one of ten identical copies, and the clipped-footer
@@ -1637,6 +1594,7 @@ windows:add('Fast Map Settings', {
     end,
     draw = function()
         styleM.card(CARD)
+        updateUiM.banner(release)
 
         if imgui.BeginTabBar("##fmTabs") then
             -- A tab per map. They share no settings any more, so one tab meant
@@ -1707,8 +1665,7 @@ windows:add('Fast Map Settings', {
             end
             if imgui.BeginTabItem("Keybinds") then
                 if imgui.BeginChild("##fmBindBody", bodySize(), false) then
-                    settingsM.renderKeybinds(Keybinds, KEYBIND_ROWS,
-                        function() settingsM.renderMapKeyMode(FastMap) end)
+                    bindSet:render()
                 end
                 imgui.EndChild()
                 imgui.EndTabItem()
@@ -1730,6 +1687,7 @@ windows:add('Fast Map Settings', {
                         end
                         imgui_funcs.CustomTooltip("The satellite map instead of the drawn one, on both maps.\nZoomed in, both stream sharper tiles for what is on screen;\nthe satellite's are a larger download the first time.")
                     end)
+                        updateUiM.section(release)
                 end
                 imgui.EndChild()
                 imgui.EndTabItem()
@@ -1746,17 +1704,12 @@ windows:add('Fast Map Settings', {
         imgui.SameLine()
         if imgui.Button("Reset to defaults") then
             cfg:reset()
-            -- cjc cannot reset the binds: the clear hook emptied them before it
-            -- captured its defaults, so its "default" is no keys at all. Reset
-            -- would therefore be a way to permanently unbind the map key.
-            keybindsM.restoreDefaults(Keybinds, KEYBIND_DEFAULTS)
-            keybindsM.cancel()   -- an armed rebind now points at a stale chord
+            bindSet:reset()   -- cjc cannot reset binds; the set restores its own
             -- The reset rewrote Settings.uiScale underneath the Interface tab's
             -- pending value, which would otherwise offer to Apply the old scale
             -- straight back over the default.
             settingsM.resync()
-            uiScaleDirty = true
-            windows:buildSizes()
+            app:requestScale()
             notification.Notification(scriptName, "Settings reset to defaults.", "warn", 6.0)
         end
         imgui.SameLine()
@@ -1764,19 +1717,19 @@ windows:add('Fast Map Settings', {
     end,
 })
 
-settingsM.setScaleCallback(function() uiScaleDirty = true end)
+settingsM.setScaleCallback(function() app:requestScale() end)
 settingsM.setStyleDefaults(newMapStyle)
-settingsM.setSizeCallback(function()
+local function sizeChanged()
     windows:buildSizes()
     -- marker sizes are derived from the per-map size set x zoom x per-map
     -- scale, so a change has to re-derive them for both maps (the callback is
     -- shared - it does not know which map's slider moved)
     fastmapM.fastmapIconSizesUpdate("FastMap")
     fastmapM.fastmapIconSizesUpdate("MiniMap")
-end)
-
-windows:buildSizes()
-scaleM.onRebuild(function() windows:buildSizes() end)
+end
+settingsM.setSizeCallback(sizeChanged)
+-- the layout edit's wheel over the mini map: its own scale, as the slider sets it
+menu.MiniMap.resize = {get = function() return FastMap.MiniMapScale end, min = 0.4, max = 3.0, onChange = sizeChanged}
 
 -- Starting zoom of the full map, from the saved settings. The wheel still
 -- moves it freely afterwards; this is only what it opens at. The mini map's
@@ -1787,31 +1740,8 @@ customMapData.FastMap.targetZoom[0] = FastMap.Zoom[0]
 fastmapM.fastmapIconSizesUpdate("FastMap")
 fastmapM.fastmapIconSizesUpdate("MiniMap")
 
--- THREE arguments: (cond, beforeFrame, draw). The atlas rebuild belongs in the
--- before-frame hook, which runs before NewFrame; doing it in the draw callback
--- faults inside cimguidx9.dll.
-local mainFrame = imgui.OnFrame(function() return not terminating end,
-function()
-    if uiScaleDirty then
-        uiScaleDirty = false
-        commitUIScale()
-    end
-end,
-function(player)
-    -- Do NOT set player.HideCursor here: attach() hands that field to
-    -- akacross.cursor, which rewrites it every update from the live consumer
-    -- set. Writing it here overrides that and the pointer never appears.
-    mousePos.x, mousePos.y = getCursorPos()
-    notification.RenderNotifications()
-    windows:render()
-    notification.RenderModalNotifications()
-end)
-
-cursorM.setup{guards = {spawned = false}}
-cursorM.attach(mainFrame)
-windows:attachCursor(cursorM, scriptName)
-windows:attachLayers(scriptName)
-notification.AttachCursor(cursorM, scriptName)
+updateUiM.attach(release, app)
+app:start()
 
 -- ---------------------------------------------------------------------------
 -- Keybinds
@@ -1869,78 +1799,40 @@ local keyFunctions = {
     the map on the press that bound it.
 ]]
 function onWindowMessage(msg, wparam, lparam)
+    -- An armed rebind takes the key first (Escape included: it cancels the
+    -- rebind rather than closing the menu).
+    if bindSet:message(msg, wparam) then return end
     -- Escape closes the focused menu instead of opening the game's pause screen.
     if windowM.escapeKey(msg, wparam, lparam) then return end
+end
 
-    -- WM_KEYDOWN / WM_SYSKEYDOWN only: KEYUP would bind on release and CHAR
-    -- gives a character, not a key.
-    if msg == 256 or msg == 260 then
-        -- Do not steal keys destined for chat or a dialog, even mid-rebind:
-        -- the capture consumes the message, so binding while a text field has
-        -- focus would swallow the user's typing.
-        if not checkChatDialogScoreboardConsolePause(true, true, false, true, false) then
-            return
-        end
-        if settingsM.captureMessage(msg, wparam) then
-            consumeWindowMessage(true, false)
+--[[
+    Hold-mode release, every tick and UNGUARDED, ahead of the bind poll.
+
+    If this sat behind the bind gate, opening chat while the key was held would
+    strand the map open: the release would arrive during a guarded frame and be
+    dropped. Closing is never the unsafe direction. autobind placed its
+    equivalent outside its guard for the same reason.
+]]
+local function releaseHeldMap()
+    local mapBind = Keybinds.FastMap
+    if FastMap.KeyMode[0] == KEYMODE_HOLD and mapBind and #mapBind.Keys > 0 then
+        if wasKeyReleased(mapBind.Keys[#mapBind.Keys]) then
+            menu.FastMap.open[0] = false
         end
     end
 end
 
-local pollKeybinds = keybindsM.poller(Keybinds, keyFunctions, {
-    allow = function()
-        -- A rebind in progress must not also fire the bind it is rebinding.
-        if settingsM.isCapturing() or not owns('keybind.map') then return false end
-        --[[
-            Hold-mode release, checked BEFORE the chat guard on purpose.
-
-            If this sat behind the guard, opening chat while the key was held would
-            strand the map open: the release would arrive during a guarded frame and
-            be dropped. Closing is never the unsafe direction, so it is unguarded.
-            autobind placed its equivalent outside the guard for the same reason.
-        ]]
-        local mapBind = Keybinds.FastMap
-        if FastMap.KeyMode[0] == KEYMODE_HOLD and mapBind and #mapBind.Keys > 0 then
-            if wasKeyReleased(mapBind.Keys[#mapBind.Keys]) then
-                menu.FastMap.open[0] = false
-            end
-        end
-
-        --[[
-            ALL FIVE guards, unlike the overlays above.
-
-            A bind is a keypress, and every one of these states means the keypress
-            belongs to something else: typing in chat, answering a dialog, the
-            scoreboard, the SAMPFUNCS console, the pause menu. Without this,
-            pressing M while writing a message opens the map and eats the M.
-
-            This is the same predicate autobind's keybind loop used
-            (keybinds.lua:295) - the overlays get the lenient set, the binds get
-            the strict one, and the difference is deliberate.
-        ]]
-        if not checkChatDialogScoreboardConsolePause(true, true, true, true, true) then
-            return false
-        end
-        -- A focused ImGui text field, in this mod or any other drawn through
-        -- akacross.window: the Z you type into a field is not a zoom. Guarded
-        -- for an older shared window.lua that predates the call.
-        if windowM.textInputActive then
-            local ok, active = pcall(windowM.textInputActive)
-            return ok and not active
-        end
-        return true
-    end,
-    report = function(name, err)
-        log.error("bind %s error: %s", name, tostring(err))
-    end,
-})
+-- The map binds act only while this script owns the map key; the five input
+-- guards and a focused text field are the set's own (akacross.hotkeys).
+local function bindsAllowed() return claimSet:owns('keybind.map') end
 
 -- ---------------------------------------------------------------------------
 -- World-space route layer
 -- ---------------------------------------------------------------------------
 function onD3DPresent()
     if terminating then return end
-    if not owns('gps.route') then return end
+    if not claimSet:owns('gps.route') then return end
     local ok, err = pcall(gpsM.drawWorld)
     if not ok then
         debugMessage(("gps drawWorld error: %s"):format(tostring(err)), true, false)
@@ -1952,14 +1844,33 @@ end
 -- ---------------------------------------------------------------------------
 function main()
     if not isSampLoaded() then return end
+    -- the SA-MP API is SAMPFUNCS' (and it needs CLEO for its opcodes)
+    if not isSampfuncsLoaded() then log.error('SAMPFUNCS (with CLEO) is required - not starting') return end
     while not isSampAvailable() do wait(100) end
+    release:start()   -- the post-update notice, then the startup check when turned on
 
-    if claimsM then claimsM.refresh() end
 
     -- Open the gate for whatever is already on disk, then fetch the rest. Run
     -- here rather than at load: downloadUrlToFile wants the game up, and the
     -- progress lines are only useful once there is somewhere to print them.
-    downloadAssets(checkAssets())
+    -- With an installed release manifest the map and icon atlases are synced
+    -- by HASH (deps.syncAssets, BOOT-5), so a republished DDS replaces an old
+    -- copy; whatever is still missing after that (the HD map, or everything
+    -- in a working copy with no manifest) takes the fetch-when-missing path.
+    local missing = checkAssets()
+    local synced = okDeps and deps.syncAssets and deps.syncAssets({
+        mod = MOD_ID,
+        log = log.scope('assets').line,
+    }, function(ok, message, count)
+        if not ok then log.warn("asset sync failed: %s", tostring(message)) end
+        if (count or 0) > 0 then
+            log.info("%d map asset(s) updated", count)
+            texturesM.want("map")
+            texturesM.want("mapIcons")
+        end
+        downloadAssets(checkAssets())
+    end)
+    if not synced then downloadAssets(missing) end
 
     -- gps wants Paths for the graph cache and the POI file; it takes a core-ish
     -- table rather than reaching for a global.
@@ -2160,8 +2071,9 @@ function main()
         if FastMap.UseHD[0] then texturesM.want("mapHD") end
     end}
 
+    -- listed for `help`; fastmapCommand answers it before any verb is parsed
     fmVerbs["log"] = {usage = "log [level|area]", desc = "what fastmap shows in chat (akacross.log)",
-        run = function(rest, cmd) log.reply(rest, ("/%s log"):format(cmd)) end}
+        run = function() end}
 
     -- Bare /fastmap opens the settings: it is what the command was already
     -- doing, and the map itself has a key.
@@ -2174,15 +2086,21 @@ function main()
     end
 
     local function fastmapCommand(cmd, params)
+        params = params or ""
+        local logArgs = params:match('^%s*[Ll][Oo][Gg]%f[%A]%s*(.-)%s*$')
+        if logArgs then log.reply(logArgs, ('/%s log'):format(cmd)) return end
+        if release:command(params) then return end   -- /fastmap update
         dispatch(fmVerbs, fmOrder, cmd, params, fmFallback)
     end
 
-    sampRegisterChatCommand("fgps",     function(p) gpsCommand("fgps", p) end)
-    sampRegisterChatCommand("route",   function(p) gpsCommand("route", p) end)
-    sampRegisterChatCommand("fastmap", function(p) fastmapCommand("fastmap", p) end)
-    sampRegisterChatCommand("fm",      function(p) fastmapCommand("fm", p) end)
+    cmdM.register("fgps",     function(p) gpsCommand("fgps", p) end)
+    cmdM.register("route",   function(p) gpsCommand("route", p) end)
+    cmdM.register("fastmap", function(p) fastmapCommand("fastmap", p) end)
+    --cmdM.register("fm",      function(p) fastmapCommand("fm", p) end) -- way too short of a command, conflicts with other mods and some servers
 
     log.info("ready - /fgps and /fastmap (both take `help`)")
+    -- a config file the schema had to reset was backed up first; say where
+    for _, note in ipairs(cfg:notes()) do say(note, clr_YELLOW) end
 
     --[[
         Post-connect init, in its own thread so the main loop (texture pump,
@@ -2228,40 +2146,59 @@ function main()
         debugMessage("fast map initialized", true, false)
     end)
 
-    while true do
-        wait(0)
-
-        pollKeybinds()
-
+    -- Each step is its own nested /perf row (thread:fastmap/<step>), so the
+    -- loop's cost is pinned on the step that has it. Off, a step is one flag
+    -- check and a call. The steps are made once, not per frame.
+    local perfOk, perfM = pcall(require, 'akacross.perf')
+    local timed = (perfOk and type(perfM) == 'table' and perfM.timed)
+        or function(_, fn, ...) return fn(...) end
+    local function claims() claimSet:tick() end   -- claims refresh every 2 s
+    local function config() cfg:poll(getGameTimer()) end
+    local function keys()
+        releaseHeldMap()
+        bindSet:poll(keyFunctions, bindsAllowed)
+    end
+    local function radar()
         -- The minimap is what REPLACES the game radar, so it drives this; the
         -- full map covers the screen anyway. Either one enabled means the game
         -- radar stays off - by stubbing CHud::DrawRadar, not with displayRadar,
         -- so the flag scripts and SA-MP hide the radar with stays theirs and
         -- the mini map can obey it (fastmap.radar.hideGameRadar). Idempotent,
         -- so calling it every tick costs a comparison.
-        radarM.hideGameRadar(owns('map.render') and (FastMap.MiniMapEnable[0]
+        radarM.hideGameRadar(claimSet:owns('map.render') and (FastMap.MiniMapEnable[0]
             or (FastMap.Enable[0] and menu.FastMap.open[0])))
-
-        texturesM.pump()
-        -- after the overview's pump: it frees tiles, and it must run here in
-        -- the main loop, never inside a frame that may have drawn them
-        tilesM.pump()
-
+    end
+    local function screen()
         -- screenRes was read once, at load. A resolution change in the game's
         -- display menu left the full map sized and centred for the old one;
         -- the scale rebuild re-runs every sizer, the factor and the fonts.
         local sw, sh = getScreenResolution()
         if sw ~= screenRes.x or sh ~= screenRes.y then
             screenRes.x, screenRes.y = sw, sh
-            uiScaleDirty = true
+            app:requestScale()
         end
-
-        if owns('gps.route') then
+    end
+    local function gps()
+        if claimSet:owns('gps.route') then
             local ok, err = pcall(gpsM.tick)
             if not ok then
                 debugMessage(("gps tick error: %s"):format(tostring(err)), true, false)
             end
         end
+    end
+
+    while true do
+        wait(0)
+        timed('thread:fastmap/claims', claims)
+        timed('thread:fastmap/config', config)
+        timed('thread:fastmap/keys', keys)
+        timed('thread:fastmap/radar', radar)
+        timed('thread:fastmap/textures', texturesM.pump)
+        -- after the overview's pump: it frees tiles, and it must run here in
+        -- the main loop, never inside a frame that may have drawn them
+        timed('thread:fastmap/tiles', tilesM.pump)
+        timed('thread:fastmap/screen', screen)
+        timed('thread:fastmap/gps', gps)
     end
 end
 
@@ -2273,11 +2210,12 @@ function onScriptTerminate(scr, quitGame)
         -- Close the exit gate first: everything below can yield or fault,
         -- and the renderer must not still be drawing while it does.
         terminating = true
+        pcall(cmdM.release, quitGame)   -- our chat commands; none while the game quits
         -- the radar is game state, not ours: never leave it hidden
         pcall(radarM.hideGameRadar, false)
-        pcall(function() cfg:save() end)
-        if claimsM then pcall(claimsM.shutdown) end
+        pcall(function() cfg:flush() end)   -- file I/O, safe on quit too
+        claimSet:shutdown()
     end
 end
 
-function onScriptLoad() if claimsM then claimsM.refresh() end end
+function onScriptLoad() claimSet:loaded() end   -- another script came up: look now

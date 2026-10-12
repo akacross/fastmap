@@ -63,8 +63,16 @@ local carboneum = {}
 
     It also refuses to SAVE a table whose load reported problems, so a partial
     read cannot overwrite good settings with defaults on the next save.
+
+    0.1.2 - STAGED WRITES. Upstream truncates the file and writes into it, so a
+    crash or full disk mid-save left an empty or half-written config, which the
+    next launch replaced with defaults. A save now writes <file>.tmp, keeps the
+    previous file as <file>.bak and only then moves the new one into place. A
+    load whose file is missing, empty or not JSON falls back to that .bak, which
+    is what a crash between the two renames leaves behind. encode() exposes the
+    exact text a save would write, for callers that compare snapshots.
 ]]
-carboneum._VERSION = '0.1.1'
+carboneum._VERSION = '0.1.2'
 -- Lines go to the script's logger (akacross.log: moonloader.log for warnings
 -- and errors, logs\akacross.log for info and above); plain print without it.
 local L do
@@ -289,6 +297,47 @@ local function preptable2json(orig, copies, isKey)
 	end
 
 
+local function readText(path)
+	local file = io.open(path, "r")
+	if not file then return nil end
+	local text = file:read("*a")
+	file:close()
+	return text
+end
+
+-- Write <path>.tmp, keep the old file as <path>.bak, then move the new one in.
+-- Errors leave the previous file (or its .bak) in place.
+local function writeStaged(path, text)
+	local temp, backup = path .. ".tmp", path .. ".bak"
+	local file = assert(io.open(temp, "w"))
+	local wrote, writeErr = file:write(text)
+	local flushed = file:flush()
+	local closed, closeErr = file:close()
+	if not wrote or not flushed or not closed then
+		os.remove(temp)
+		error("CarboneumJsonConfig: could not write " .. path .. ": " .. tostring(writeErr or closeErr))
+	end
+	local existed = readText(path) ~= nil
+	if existed then
+		os.remove(backup)
+		local kept, keepErr = os.rename(path, backup)
+		if not kept then
+			os.remove(temp)
+			error("CarboneumJsonConfig: could not keep a backup of " .. path .. ": " .. tostring(keepErr))
+		end
+	end
+	local moved, moveErr = os.rename(temp, path)
+	if not moved then
+		if existed then os.rename(backup, path) end
+		os.remove(temp)
+		error("CarboneumJsonConfig: could not replace " .. path .. ": " .. tostring(moveErr))
+	end
+end
+
+function carboneum.encode(table)
+	return json.encode(preptable2json(table), {indent = true})
+end
+
 function carboneum.load(path, table, original)
 	
 	local original = original or preptable2json(table)
@@ -302,19 +351,21 @@ function carboneum.load(path, table, original)
 	end
 	setmetatable(table, mt)
 
-	local file = io.open(pathFixer(path), "r") -- open json file in read mode
-	
-	if not file then -- if json doesn't exist
-		carboneum.save(path, table)
-		return
-	end
-
-	local filestr = file:read("*a") -- read json file
-	file:close()
-
-	if filestr == "" then -- if json is empty (for some reason)
-		carboneum.save(path, table)
-		return
+	local fixed = pathFixer(path)
+	local filestr = readText(fixed)
+	local jsonTable = filestr and filestr ~= "" and json.decode(filestr) or nil
+	if type(jsonTable) ~= "table" then
+		-- Missing, empty or corrupt: a staged save that was interrupted leaves
+		-- the previous settings in the .bak, so prefer those over defaults.
+		local backup = readText(fixed .. ".bak")
+		local recovered = backup and backup ~= "" and json.decode(backup) or nil
+		if type(recovered) == "table" then
+			L.warn('recovered %s from its .bak', tostring(path))
+			jsonTable = recovered
+		elseif not filestr or filestr == "" then -- nothing at all: write the defaults
+			carboneum.save(path, table)
+			return
+		end
 	end
 	
 	failedLoads[table] = true
@@ -323,7 +374,9 @@ function carboneum.load(path, table, original)
 		hadIssue = true
 		L.warn('%s', tostring(message))
 	end
-	local jsonTable = json.decode(filestr)
+	if type(jsonTable) ~= "table" then
+		error("CarboneumJsonConfig: " .. tostring(path) .. " is not valid JSON and has no usable .bak")
+	end
 	
 	function table_merge(target, source) 
 		for k, v in pairs(source) do
@@ -416,21 +469,12 @@ end
 function carboneum.save(path, table)
     assert(not failedLoads[table],
         "CarboneumJsonConfig: refusing to overwrite settings after an incomplete load; reload or explicitly reset the config")
-    -- Finish conversion before opening the existing file for writing.
-    local encoded = json.encode(preptable2json(table), {indent = true})
-    local file = assert(io.open(pathFixer(path), "w"))
-    file:write(encoded)
-    file:flush()
-    file:close()
+    -- Finish conversion before touching any file.
+    writeStaged(pathFixer(path), carboneum.encode(table))
 end
 
 function configreset(path, table, original)
-	local file = io.open(pathFixer(path), "w")
-	
-	file:write(json.encode(original, {indent = true}))
-	file:flush()
-	file:close()
-	
+	writeStaged(pathFixer(path), json.encode(original, {indent = true}))
 	carboneum.load(path, table, original)
 end
 

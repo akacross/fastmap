@@ -1,9 +1,12 @@
 -- Loaded once by MoonLoader import(), not by require(). Each producer imports
 -- this same script, whose EXPORTS functions execute in the owning Lua state.
 script_name('akacross.overlay_host')
-script_version('0.4.1')
+script_version('0.6.0')
 script_properties('work-in-pause')
-local _VERSION = '0.4.1'
+
+-- /perf (akacross.perf): first, so it sees this script's waits and handlers. Inert until /perf.
+do local ok, perf = pcall(require, 'akacross.perf'); if ok then perf.setup{env = getfenv(1)} end end
+local _VERSION = '0.6.0'  -- 0.6.0: /layout - every mod's on-screen elements move and resize at once (akacross.window layout edit), with a banner while it lasts; 0.5.2: a frame whose lists disagree with its totals is skipped, never handed to the renderer (it would write past the vertex buffer); 0.5.1: our own frame is deferred into the composite and held while the streams are unchanged; 0.5.0: every producer's frame drawn in one RenderDrawData (1.72); 0.4.9: a held script's windows stay declared (clicks, cover); 0.4.8: stored frames forgotten on device lost/reset; 0.4.7: a frame is painted while presented or held this frame or the last; 0.4.6: EXPORTS.hold paints a producer's last frame again; 0.4.5: /perf rows say why collect rebuilt; 0.4.4: /perf rows per frame step; 0.4.3: EXPORTS.keep; 0.4.2: profiled by /perf
 local imgui = require('akacross.mimgui')
 local bit = require('bit')
 local ffi = require('ffi')
@@ -47,6 +50,17 @@ function EXPORTS.submit(id, path, name, frame, priority, backend, json)
     local ok, result = pcall(function()
         return queue:submit(id, path, name, frame, priority, backend, decodeJson(json))
     end)
+    if not ok then log(result) end
+    return ok and result == true
+end
+
+--- keep(id, path, name, frame) -> true when the stream's last packet stands for
+--- `frame` too: a producer whose commands did not change since its last
+--- submit sends this instead (akacross.draw), so nothing is encoded, copied
+--- across states or decoded. False: submit in full.
+function EXPORTS.keep(id, path, name, frame)
+    if stopped or not live(id, path) then return false end
+    local ok, result = pcall(queue.keep, queue, id, path, name, frame)
     if not ok then log(result) end
     return ok and result == true
 end
@@ -112,7 +126,20 @@ end
     nothing moves. The number is handed out here, from one counter, and only
     to the script that actually won a click.
 ]]
-local frames, seqOf, nextSeq = {}, {}, 0
+local seqOf, nextSeq = {}, 0
+--[[
+    Each script's last presented frame: id -> {path, layer, ptr, at}. `at` is
+    the game frame it was last presented or held in, and it is painted while
+    that is this frame or the one before. Not "presented since the last paint":
+    MoonLoader dispatches onD3DPresent in no fixed order, and once a producer
+    renders only at its refresh rate (window REFRESH), a frame in which it
+    renders AFTER this paint had neither a hold nor a present yet - radio's
+    controls went blank 30 times a second. Within the grace frame the previous
+    draw data stands in; a producer that stops is gone one frame later.
+]]
+local lastFrame = {}
+local FRAME_MOD = 4294967296
+local function current(f) return f.at and ((currentFrame() - f.at) % FRAME_MOD) <= 1 end
 -- The layer each script's frame was last painted at. `frames` is emptied by
 -- every paint, and hit-testing happens between paints, so it is kept apart.
 local paintedLayer = {}
@@ -125,8 +152,27 @@ function EXPORTS.present(id, path, layer, ptr, imguiVersion)
     -- the producer draws locally when the host uses a different build.
     if (imguiVersion or '1.72') ~= (imgui._IMGUI_VERSION or '1.72')
        or type(imgui.RenderForeign) ~= 'function' then return false end
-    frames[id] = {path = path, layer = layer, ptr = ptr}
+    lastFrame[id] = {path = path, layer = layer, ptr = ptr, at = currentFrame()}
     paintedLayer[id] = layer
+    return true
+end
+
+--[[
+    hold(id, path) -> true when this script's last presented frame is painted
+    again this frame. A producer whose visible windows are all passive
+    overlays with a refresh rate (akacross.app) runs no ImGui frame between
+    refreshes - mimgui HOLD - so its draw data is exactly what it last
+    rendered and stays valid: painting it again costs the producer nothing.
+    False: nothing to hold (a reloaded host); the producer renders next frame.
+]]
+function EXPORTS.hold(id, path)
+    if stopped or not live(id, path) then return false end
+    local entry = lastFrame[id]
+    if not entry or entry.path ~= path then return false end
+    entry.at = currentFrame()
+    paintedLayer[id] = entry.layer
+    -- still on screen, so still there for clicks and cover (overlay_windows)
+    windows:touch(id, entry.at)
     return true
 end
 
@@ -213,22 +259,142 @@ function EXPORTS.widths(id, path, stream)
     return table.concat(out, ',')
 end
 
-local function paintForeign()
-    local list = {}
-    for id, f in pairs(frames) do
-        if live(id, f.path) then list[#list + 1] = {id = id, f = f} end
+--[[
+    The composite: every producer's last frame, in layer order. 1.72 draw data
+    is a list of self-contained draw lists, and the DX9 renderer already walks
+    such a list into ONE vertex buffer under ONE state setup - so the frames
+    are drawn as a single ImDrawData holding all their lists in paint order,
+    not one RenderForeign each: a full state capture, buffer upload and setup
+    per producer was most of this step (/perf: 0.195 ms/frame for 6-8 frames).
+    The order of lists is the order of painting, so layering is unchanged.
+    Other ImGui versions (1.92's draw data also carries its context's texture
+    updates) and frames that disagree on the display still draw one by one.
+]]
+local MERGE = (imgui._IMGUI_VERSION or '1.72') == '1.72' and pcall(ffi.typeof, 'ImDrawData')
+local mergedBox = MERGE and ffi.new('ImDrawData[1]') or nil   -- RenderForeign takes a pointer
+local merged = mergedBox and mergedBox[0] or nil
+local mergedLists, mergedCap = nil, 0
+local order, orderN = {}, 0
+local function byPaint(a, b)
+    local fa, fb = lastFrame[a], lastFrame[b]
+    if fa.layer ~= fb.layer then return fa.layer < fb.layer end
+    local sa, sb = seqOf[a] or 0, seqOf[b] or 0
+    if sa ~= sb then return sa < sb end
+    return a < b
+end
+
+-- The host's own frame (the primitive streams), deferred by mimgui to here so
+-- it is drawn in the same call, first - under every producer's windows, as it
+-- was when mimgui drew it in its own handler. Valid until this context's next
+-- NewFrame; a held frame simply draws it again. Forgotten on device loss.
+local ownData = nil
+
+--[[
+    A frame is checked before it reaches the renderer (1.72, whose layout is
+    known here). ImGui's DX9 renderer sizes the vertex and index buffers from
+    TotalVtxCount/TotalIdxCount and then copies every list into them: a frame
+    whose lists hold more than its totals say - draw data from a context that
+    has since been destroyed, or memory overwritten - writes past the locked
+    buffer into DXVK's heap, which surfaces later and elsewhere (a corrupted
+    free list in d3d9.dll on alt-tab, 2026-10-11). A frame that fails is
+    skipped and forgotten, and said once per script.
+]]
+local MAX_LISTS, MAX_ITEMS = 4096, 4 * 1024 * 1024
+local refused = {}
+local function counted(d)
+    local n = d.CmdListsCount
+    if n < 0 or n > MAX_LISTS or (n > 0 and d.CmdLists == nil) then return nil end
+    local vtx, idx = 0, 0
+    for j = 0, n - 1 do
+        local l = d.CmdLists[j]
+        if l == nil then return nil end
+        local v, i = l.VtxBuffer.Size, l.IdxBuffer.Size
+        if v < 0 or i < 0 or v > MAX_ITEMS or i > MAX_ITEMS then return nil end
+        vtx, idx = vtx + v, idx + i
     end
-    frames = {}
-    table.sort(list, function(a, b)
-        if a.f.layer ~= b.f.layer then return a.f.layer < b.f.layer end
-        local sa, sb = seqOf[a.id] or 0, seqOf[b.id] or 0
-        if sa ~= sb then return sa < sb end
-        return a.id < b.id
-    end)
-    for _, e in ipairs(list) do
-        local ok, err = pcall(imgui.RenderForeign, ffi.cast('void*', e.f.ptr))
+    if vtx ~= d.TotalVtxCount or idx ~= d.TotalIdxCount then return nil end
+    return vtx, idx
+end
+local function refuse(id, why)
+    lastFrame[id] = nil
+    if not refused[id] then
+        refused[id] = true
+        local s = script.get(id)
+        log(('skipped a frame from %s: %s'):format(s and s.name or tostring(id), why))
+    end
+end
+
+local function renderOneByOne()
+    if ownData ~= nil then
+        local ok, err = pcall(imgui.RenderForeign, ownData)
         if not ok then log(err) end
     end
+    for i = 1, orderN do
+        local id = order[i]
+        local f = lastFrame[id]
+        if f then
+            if MERGE and not counted(ffi.cast('ImDrawData*', f.ptr)) then
+                refuse(id, 'its lists disagree with its totals')
+            else
+                local ok, err = pcall(imgui.RenderForeign, ffi.cast('void*', f.ptr))
+                if not ok then log(err) end
+            end
+        end
+    end
+end
+
+local function paintForeign()
+    local now = currentFrame()
+    for i = orderN, 1, -1 do order[i] = nil end
+    orderN = 0
+    for id, f in pairs(lastFrame) do
+        if not live(id, f.path) then lastFrame[id] = nil
+        elseif f.at and ((now - f.at) % FRAME_MOD) <= 1 then orderN = orderN + 1; order[orderN] = id end
+    end
+    if orderN == 0 and ownData == nil then return end
+    if orderN > 1 then table.sort(order, byPaint) end
+    if not merged or orderN + (ownData ~= nil and 1 or 0) == 1 then return renderOneByOne() end
+
+    local count, idx, vtx, first = 0, 0, 0, nil
+    local skip = nil   -- [i] = true: refused below, left out of the merge
+    for i = 0, orderN do
+        local d = i == 0 and ownData or (i > 0 and ffi.cast('ImDrawData*', lastFrame[order[i]].ptr)) or nil
+        if d ~= nil and d.Valid and d.CmdListsCount > 0 then
+            local v, x = counted(d)
+            if not v then
+                skip = skip or {}
+                skip[i] = true
+                if i == 0 then ownData = nil; log('skipped our own frame: its lists disagree with its totals')
+                else refuse(order[i], 'its lists disagree with its totals') end
+            else
+                if not first then first = d
+                elseif d.DisplayPos.x ~= first.DisplayPos.x or d.DisplayPos.y ~= first.DisplayPos.y
+                    or d.DisplaySize.x ~= first.DisplaySize.x or d.DisplaySize.y ~= first.DisplaySize.y then
+                    return renderOneByOne()
+                end
+                -- the totals the renderer sizes its buffers by: what was counted
+                count, idx, vtx = count + d.CmdListsCount, idx + x, vtx + v
+            end
+        end
+    end
+    if count == 0 then return end
+    if count > mergedCap then
+        mergedCap = math.max(count, mergedCap * 2, 16)
+        mergedLists = ffi.new('ImDrawList*[?]', mergedCap)
+    end
+    local n = 0
+    for i = 0, orderN do
+        local f = i > 0 and lastFrame[order[i]] or nil
+        local d = i == 0 and ownData or (f and ffi.cast('ImDrawData*', f.ptr)) or nil
+        if d ~= nil and d.Valid and not (skip and skip[i]) then
+            for j = 0, d.CmdListsCount - 1 do mergedLists[n] = d.CmdLists[j]; n = n + 1 end
+        end
+    end
+    merged.Valid, merged.CmdLists, merged.CmdListsCount = true, mergedLists, n
+    merged.TotalIdxCount, merged.TotalVtxCount = idx, vtx
+    merged.DisplayPos, merged.DisplaySize, merged.FramebufferScale = first.DisplayPos, first.DisplaySize, first.FramebufferScale
+    local ok, err = pcall(imgui.RenderForeign, mergedBox)
+    if not ok then log(err) end
 end
 
 -- Passive renderer: never claim mouse, keyboard, cursor, or player controls.
@@ -243,33 +409,109 @@ imgui.OnInitialize(function()
     -- while this always-active renderer has no commands to draw.
     io.ConfigFlags = bit.bor(io.ConfigFlags, imgui.ConfigFlags.NoMouseCursorChange)
     io.MouseDrawCursor = false
+    -- our own frame is drawn by the composite, with every producer's
+    if type(imgui.DeferPresent) == 'function' then
+        imgui.DeferPresent(function(drawData) ownData = ffi.cast('ImDrawData*', drawData) end)
+    end
 end)
-local subscription = imgui.OnFrame(function() return not stopped end, function()
-    local commands = queue:collect(memory.getuint32(0xB7CB4C), live)
+-- /perf rows for this frame's steps (akacross.perf.timed); a plain call while off.
+local perfOk, perfM = pcall(require, 'akacross.perf')
+local timed = (perfOk and type(perfM) == 'table' and perfM.timed) or function(_, fn, ...) return fn(...) end
+local missKeys = {}
+local function collectNow()
+    local result = queue:collect(memory.getuint32(0xB7CB4C), live)
+    -- /perf: how often the sorted list is reused, and why it was rebuilt
+    if perfOk and perfM.on then
+        local why = queue.lastMiss
+        local key = why and missKeys[why]
+        if why and not key then key = 'ui:overlay/changed collect: ' .. why; missKeys[why] = key end
+        local t0, m0 = perfM.begin()
+        perfM.finish(key or 'ui:overlay/changed collect: reused', t0, m0, true)
+    end
+    return result
+end
+local function prepareNow(commands) return painter:prepare(commands) end
+local function paintNow() painter:paint(prepared) end
+
+local EMPTY = {}
+local function frameCommands()
+    local commands = timed('ui:overlay/collect', collectNow)
     -- Suppress buffered HUD data immediately on pause rather than waiting a
     -- frame for producers to publish their hidden state.
     if isPauseMenuActive() or (isSampAvailable() and
         (sampIsScoreboardOpen() or sampGetChatDisplayMode() == 0 or isKeyDown(0x79))) then
-        commands = {}
+        commands = EMPTY
     end
-    local ok, result, widths = pcall(function() return painter:prepare(commands) end)
+    return commands
+end
+
+--[[
+    HOLD for our own frame. The streams are collected every frame - in
+    CanHold, which mimgui asks before deciding - and when the list is the one
+    painted last frame (overlay_queue hands back the same table while nothing
+    changed: 335 of 337 frames in /perf), nothing is built: no NewFrame, no
+    paint, no Render, and the composite draws the last frame's data again.
+    Never while a glyph waits for the atlas, nor for a native-only frame (the
+    native renderer draws to the screen, not into the draw data), nor before
+    our frame has been deferred once.
+]]
+local pending, pendingFrame, paintedCommands, paintedHoldable = nil, nil, nil, false
+local function atlasPending() return type(im.pending) == 'function' and im.pending() end
+
+local subscription = imgui.OnFrame(function() return not stopped end, function()
+    local commands = pending
+    if commands == nil or pendingFrame ~= currentFrame() then commands = frameCommands() end
+    pending = nil
+    local ok, result, widths = pcall(timed, 'ui:overlay/prepare', prepareNow, commands)
     prepared = ok and result or {}
     if not ok then log(result) end
     measuredWidths = ok and widths or measuredWidths
+    paintedCommands = commands
+    paintedHoldable = ok and (#prepared == 0 or prepared[1].backend == 'imgui') or false
 end, function()
-    local ok, err = pcall(function() painter:paint(prepared) end)
+    local ok, err = pcall(timed, 'ui:overlay/paint', paintNow)
     if not ok then log(err) end
 end)
 subscription.HideCursor = true
 subscription.LockPlayer = false
+subscription.CanHold = function()
+    if stopped or ownData == nil then return false end
+    pending, pendingFrame = frameCommands(), currentFrame()
+    return pending == paintedCommands and paintedHoldable and not atlasPending()
+end
+subscription.OnHold = function() pending = nil end
 
 -- Registered after mimgui's handler (OnFrame above installed it), so this runs
 -- after our own EndFrame: producers' windows land above the text streams we
 -- paint, which is the order menus over HUD wants anyway.
+-- A lost or reset device released every script's ImGui textures (the font
+-- atlas); a stored frame's draw data still points at them. Forget them all:
+-- a hold then has nothing to stand on and the producer renders afresh, and
+-- the grace frame cannot paint one. Painting one crashed d3d9.dll on alt-tab.
+local function forgetFrames() lastFrame = {}; ownData = nil end
+addEventHandler('onD3DDeviceLost', forgetFrames)
+addEventHandler('onD3DDeviceReset', forgetFrames)
+
+local layoutOk, layoutM = pcall(require, 'akacross.window')
+if not layoutOk or type(layoutM) ~= 'table' or not layoutM.globalEditing then layoutM = nil end
+local bannerFont = nil
+local BANNER = 'EDITING LAYOUT  -  drag to move, scroll to resize  -  Escape or /layout to finish'
+local function paintBanner()
+    if not bannerFont or not layoutM or not layoutM.globalEditing() then return end
+    local sw = getScreenResolution()
+    local w, h = renderGetFontDrawTextLength(bannerFont, BANNER), renderGetFontDrawHeight(bannerFont)
+    local x, y = math.floor((sw - w) / 2), 10
+    renderDrawBox(x - 12, y - 6, w + 24, h + 12, 0xE0141820)
+    renderDrawBox(x - 12, y + h + 6, w + 24, 2, 0xFFF2B82E)
+    renderFontDrawText(bannerFont, BANNER, x, y, 0xFFF2B82E)
+end
+
 addEventHandler('onD3DPresent', function()
     if stopped then return end
-    local ok, err = pcall(paintForeign)
+    local ok, err = pcall(timed, 'ui:overlay/composite', paintForeign)
     if not ok then log(err) end
+    local okB, errB = pcall(paintBanner)
+    if not okB then log(errB) end
 end)
 
 local function message(text)
@@ -359,6 +601,21 @@ function main()
     end
     while not isSampAvailable() do wait(100) end
     sampRegisterChatCommand('overlaylayer', command)
+    bannerFont = renderCreateFont('Arial', 10, 5)   -- 5 = FCR_BOLD + FCR_BORDER
+    --[[
+        /layout: every mod's on-screen elements move and resize at once - the
+        same global layout edit each mod's Interface tab starts (akacross.window
+        LAYOUT EDIT). This host only flips the switch and, while it is on,
+        draws the banner: it is passive (no input), so Escape, /layout or a
+        mod's Done button end it.
+    ]]
+    sampRegisterChatCommand('layout', function()
+        if not layoutM then message('the layout edit needs akacross.window'); return end
+        local on = not layoutM.globalEditing()
+        layoutM.setEditing('global', on)
+        message(on and 'Editing every mod\'s layout: drag to move, scroll to resize. Escape or /layout finishes.'
+            or 'Layout edit finished.')
+    end)
     wait(-1)
 end
 
@@ -366,7 +623,7 @@ function onScriptTerminate(scr, quitGame)
     queue:remove(scr.id)
     windows:remove(scr.id)
     toasts:remove(scr.id)
-    frames[scr.id] = nil
+    lastFrame[scr.id] = nil
     seqOf[scr.id] = nil
     paintedLayer[scr.id] = nil
     if scr == thisScript() then

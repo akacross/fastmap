@@ -60,7 +60,7 @@
     and centred text moves by a fraction.
 ]]
 
-local M = { _VERSION = '0.3.3' }
+local M = { _VERSION = '0.3.5' }  -- 0.3.5: pending(); 0.3.4: hold(canHold, onHold) for mimgui HOLD on the pass's subscription
 -- Lines go to the script's logger (akacross.log: moonloader.log for warnings
 -- and errors, logs\akacross.log for info and above); plain print without it.
 local L do
@@ -1211,15 +1211,31 @@ function M.attach(pass, visiblePredicate)
     drawPass, visible = pass, visiblePredicate
 end
 
+--[[
+    hold(canHold, onHold): mimgui HOLD for the pass's subscription (loaders
+    1.7.3 / 1.92.8.1 and later). While canHold() is true and every other
+    rendering subscription of the script can hold too, mimgui builds no frame
+    and calls onHold() instead. akacross.draw passes these for a central pass
+    with a refresh; nil clears them.
+]]
+function M.hold(canHold, onHold)
+    if sub then sub.CanHold, sub.OnHold = canHold, onHold end
+end
+
 --- Stop drawing. The subscription STAYS - see above; it simply stops being
 --- active, because frameCondition has no pass to report.
 function M.detach()
     drawPass, visible = nil, nil
+    if sub then sub.CanHold, sub.OnHold = nil, nil end
 end
 
 --- Nothing. This backend draws inside imgui's frame, not in the consumer's
 --- present; see the header.
 function M.present() end
+
+--- pending() -> true while text is waiting to be baked into the atlas: the
+--- next frame has to be built (the bake runs before NewFrame), not held.
+function M.pending() return #pending > 0 end
 
 --- {entries =, baked =, handles =, pending =} for a diagnostic command. A baked
 --- count that climbs with nothing but menu use is the atlas growth the release

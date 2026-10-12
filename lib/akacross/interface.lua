@@ -46,12 +46,14 @@
     it straight back over the defaults.
 ]]
 
-local M = { _VERSION = '0.1.1' }
+local M = { _VERSION = '0.2.0' }  -- 0.2.0: the Layout section (edit this mod's on-screen elements, or every mod's); 0.1.2: opts.min/opts.max for the UI-scale slider
 
 local imgui = require('akacross.mimgui')
 local scaleM = require('akacross.scale')
 local imgui_funcs = require('akacross.imgui_funcs')
 local style = require('akacross.style')
+local windowOk, windowM = pcall(require, 'akacross.window')
+if not windowOk or type(windowM) ~= 'table' or not windowM.setEditing then windowM = nil end
 
 local new = imgui.new
 
@@ -88,6 +90,7 @@ function M.pendingScale() return pending[0] end
                    function returning a number, evaluated per frame
     opts.notes     list of strings printed dim under the readout
     opts.extras    function drawn last, for anything mod-specific
+    opts.min, opts.max   the UI-scale slider's range (default 0.5 - 2.0)
 ]]
 function M.render(opts)
     local uiScale = opts.uiScale
@@ -99,7 +102,7 @@ function M.render(opts)
     style.section("Interface")
 
     style.labelled("UI scale")
-    imgui.SliderFloat("##IfaceUiScale", pending, UI_SCALE_MIN, UI_SCALE_MAX, "%.2fx")
+    imgui.SliderFloat("##IfaceUiScale", pending, opts.min or UI_SCALE_MIN, opts.max or UI_SCALE_MAX, "%.2fx")
     style.endLabelled()
     imgui_funcs.CustomTooltip(opts.scaleTooltip or
         "Size of this mod's windows, on top of the automatic resolution scaling.\n" ..
@@ -135,6 +138,8 @@ function M.render(opts)
         if ov.tooltip then imgui_funcs.CustomTooltip(ov.tooltip) end
     end
 
+    M.layout()
+
     if opts.factors and #opts.factors > 0 then
         imgui.Spacing()
         local parts = {}
@@ -153,6 +158,29 @@ function M.render(opts)
         local ok, err = pcall(opts.extras)
         if not ok then imgui.TextDisabled("extras failed: " .. tostring(err)) end
     end
+end
+
+--[[
+    layout() - the Layout section: move and resize this mod's on-screen
+    elements (local), or every mod's at once (global). Drawn by render() when
+    the mod has any (akacross.window: a `movable` window or addEditable); a
+    mod whose settings do not use render() calls it where it fits.
+]]
+function M.layout()
+    if not windowM or not windowM.hasEditables() then return end
+    style.section("Layout")
+    local scope = windowM.editScope()
+    if imgui.Button((scope == 'local' and "Done editing" or "Edit layout") .. "##IfaceLayoutLocal") then
+        windowM.setEditing('local', scope ~= 'local')
+    end
+    imgui_funcs.CustomTooltip("Move and resize this mod's on-screen elements.")
+    imgui.SameLine()
+    if imgui.Button((scope == 'global' and "Done editing all" or "Edit all mods") .. "##IfaceLayoutGlobal") then
+        windowM.setEditing('global', scope ~= 'global')
+    end
+    imgui_funcs.CustomTooltip("Move and resize every mod's on-screen elements at once.\n/layout does the same from anywhere.")
+    imgui.TextDisabled(scope and "Drag an outlined element to move it, scroll over it to resize. Escape finishes."
+        or "Elements only move while you edit the layout.")
 end
 
 return M

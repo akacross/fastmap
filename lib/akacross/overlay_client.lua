@@ -1,5 +1,5 @@
 -- Only numbers, strings and JSON cross MoonLoader's separate Lua states.
-local M = {_VERSION = '0.1.4'}
+local M = {_VERSION = '0.1.7'}  -- 0.1.7: hold(); 0.1.6: send() - keep or submit, with /perf rows; 0.1.5: keep()
 -- The default for this library's `log` option: the script's logger
 -- (akacross.log, level read from each line's words), or print without it.
 local DEFAULT_LOG do
@@ -46,6 +46,113 @@ function M.new(name, priority, env)
             return true
         end
         failed(ok and (reason or 'owner script not running') or found)
+        return false
+    end
+
+    --- keep() -> true when the host now holds this stream's last submission
+    --- for this frame too (the commands did not change). False - not
+    --- connected, a host older than 0.4.3 without keep, nothing to keep - means
+    --- submit in full; never an error and never a reconnect.
+    function client:keep()
+        if not self:ready() then return false end
+        local fn = api.keep
+        if type(fn) ~= 'function' then return false end
+        local ok, result = pcall(fn, owner.id, owner.path, name, frame())
+        return ok and result == true
+    end
+
+    --- hold() -> true when the host paints this script's last presented
+    --- window frame again this frame (mimgui HOLD: no frame was rendered).
+    --- False - not connected, an older host, nothing to hold - means render.
+    function client:hold()
+        if not self:ready() then return false end
+        local fn = api.hold
+        if type(fn) ~= 'function' then return false end
+        local ok, result = pcall(fn, owner.id, owner.path)
+        return ok and result == true
+    end
+
+    --[[
+        send(backend, commands) -> accepted. What a producer calls every frame:
+        commands equal to the last ones the host accepted (op, layer, align,
+        tag, every argument - a font description element by element) become
+        keep(), anything else a full submit. A HUD's frame is usually the
+        same as the last one; autobind's text elements submitted in full every
+        frame, which made the host rebuild its whole list every frame
+        (/perf "ui:overlay/changed collect: new packet autobind:elements").
+
+        /perf rows per stream: ui:<name>/kept, /sent, and /changed <command>
+        naming what made a sent frame different.
+    ]]
+    local lastSent, lastBackend
+    local perfModule, perfKeys
+
+    local function sameArg(a, b)
+        if a == b then return true end
+        if type(a) ~= 'table' or type(b) ~= 'table' or #a ~= #b then return false end
+        for i = 1, #a do
+            if a[i] ~= b[i] then return false end
+        end
+        return true
+    end
+
+    local function differs(x, y)
+        if x.op ~= y.op or x.layer ~= y.layer or x.align ~= y.align or x.tag ~= y.tag then
+            return 'op/layer'
+        end
+        local ax, ay = x.args, y.args
+        if #ax ~= #ay then return 'args' end
+        for j = 1, #ay do
+            if not sameArg(ax[j], ay[j]) then return j end
+        end
+        return nil
+    end
+
+    local function firstChange(a, b)
+        if not a then return 'first frame' end
+        if #a ~= #b then return ('count %d -> %d'):format(#a, #b) end
+        for i = 1, #b do
+            local why = differs(a[i], b[i])
+            if why then return ('%s#%d %s'):format(tostring(b[i].op), i, type(why) == 'number' and ('arg ' .. why) or why) end
+        end
+        return 'unchanged'
+    end
+
+    local function same(a, b)
+        if #a ~= #b then return false end
+        for i = 1, #b do
+            if differs(a[i], b[i]) then return false end
+        end
+        return true
+    end
+
+    local function row(suffix, t0, m0)
+        local key = perfKeys[suffix]
+        if not key then key = ('ui:%s/%s'):format(name, suffix); perfKeys[suffix] = key end
+        perfModule.finish(key, t0, m0, true)
+    end
+
+    function client:send(backend, commands)
+        if perfModule == nil then
+            local ok, p = pcall(require, 'akacross.perf')
+            perfModule, perfKeys = ok and type(p) == 'table' and p or false, {}
+        end
+        local t0, m0
+        if perfModule and perfModule.on then t0, m0 = perfModule.begin() end
+        if lastSent and lastBackend == backend and same(lastSent, commands) and self:keep() then
+            if t0 then row('kept', t0, m0) end
+            return true
+        end
+        if t0 then
+            local t1, m1 = perfModule.begin()
+            row('changed ' .. firstChange(lastBackend == backend and lastSent or nil, commands), t1, m1)
+        end
+        if self:submit(backend, commands) then
+            lastSent, lastBackend = commands, backend
+            if t0 then row('sent', t0, m0) end
+            return true
+        end
+        lastSent = nil
         return false
     end
 

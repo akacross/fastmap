@@ -17,6 +17,10 @@ local subscriptionsInitialize = {}
 local subscriptionsNewFrame = {}
 local eventsRegistered = false
 local active = false
+-- A held frame (mimgui HOLD) is still a live window: its input is routed to
+-- ImGui and processed by the next real frame. Dropping it with `active`
+-- swallowed every key typed into a text box once its menu idled (1.92.8.5).
+local held = false
 local cursorActive = false
 local playerLocked = false
 local iniFilePath = nil
@@ -161,6 +165,39 @@ local function InitializeRenderer()
     end
 end
 
+--[[
+    HOLD (akacross). A subscription may say its last frame still stands:
+    sub.CanHold() true, and sub.OnHold() hands that frame on (the overlay host
+    paints it again). When EVERY subscription that wants to render can hold,
+    this context runs no frame at all - no NewFrame, no Render - so its draw
+    data stays exactly as last rendered and remains valid to paint. Decided
+    here, with every subscription in view: one that does not hold means a real
+    frame for all of them, because they share the context.
+]]
+-- Set by a device lost or reset, cleared by the next frame that renders: the
+-- last draw data points at textures the reset released (the font atlas), and
+-- painting it again crashed d3d9.dll on alt-tab (2026-10-09). No hold until a
+-- real frame has rebuilt them.
+local mustRender = false
+
+local function holdAll()
+    if mustRender or not renderer or renderer.lost then return false end
+    local any = false
+    for _, sub in ipairs(subscriptionsNewFrame) do
+        if sub._render then
+            if not sub.CanHold then return false end
+            local ok, can = pcall(sub.CanHold)
+            if not (ok and can) then return false end
+            any = true
+        end
+    end
+    if not any then return false end
+    for _, sub in ipairs(subscriptionsNewFrame) do
+        if sub._render and sub.OnHold then pcall(sub.OnHold) end
+    end
+    return true
+end
+
 local function RegisterEvents()
     addEventHandler('onD3DPresent', function()
         if active then
@@ -188,6 +225,7 @@ local function RegisterEvents()
                     imgui_set_mouse_cursor(ImGuiMouseCursor_None)
                 end
                 renderer:EndFrame(not wantShowCursor and not isCursorActive())
+                mustRender = false   -- rendered on this device: holding is safe again
             end
         end
     end)
@@ -220,7 +258,7 @@ local function RegisterEvents()
             return
         end
 
-        if not mimgui.DisableInput and active then
+        if not mimgui.DisableInput and (active or held) then
             local keyboard = keyboardMsgs[msg]
             local mouse = mouseMsgs[msg]
             local setcursor = msg == winmsg.WM_SETCURSOR
@@ -260,6 +298,7 @@ local function RegisterEvents()
     end)
 
     addEventHandler('onD3DDeviceLost', function()
+        mustRender = true
         if renderer and not renderer.lost then
             renderer:InvalidateDeviceObjects()
             renderer.lost = true
@@ -267,6 +306,7 @@ local function RegisterEvents()
     end)
 
     addEventHandler('onD3DDeviceReset', function()
+        mustRender = true
         if renderer then
             renderer.lost = false
             renderer:SwitchContext()
@@ -274,10 +314,13 @@ local function RegisterEvents()
         end
     end)
 
-    addEventHandler('onScriptTerminate', function(scr)
+    addEventHandler('onScriptTerminate', function(scr, quitGame)
         if scr == script.this then
             ShowCursor(false)
             LockPlayer(false)
+            -- Quitting: release nothing into a device being torn down (see
+            -- ImplDX9:Abandon). A reload still releases everything.
+            if quitGame and renderer and renderer.Abandon then pcall(renderer.Abandon, renderer) end
         end
     end)
 
@@ -285,9 +328,15 @@ local function RegisterEvents()
         while true do
             wait(0)
             local activate, wantShowCursor, lockPlayer = ComputeSubscriptionsState()
+            -- A held frame is still on screen: the pointer and the lock stay as
+            -- they are. Dropping them with `active` hid the cursor on every
+            -- hold and showed it again - re-centred - on the next real frame.
+            local wanted = activate
+            if activate and holdAll() then activate = false end
             active = activate
-            ShowCursor(active and wantShowCursor)
-            LockPlayer(active and lockPlayer)
+            held = wanted and not activate
+            ShowCursor(wanted and wantShowCursor)
+            LockPlayer(wanted and lockPlayer)
         end
     end)
     updaterThread.work_in_pause = true
@@ -338,7 +387,7 @@ local function ImGuiEnumRemap(prefix, remap)
 end
 
 --- API ---
-mimgui._VERSION = '1.92.8'
+mimgui._VERSION = '1.92.8.5'  -- 1.92.8.5: input is routed while a frame is held; 1.92.8.4: a held frame keeps the pointer and the lock; 1.92.8.3: on quit no D3D object is released (ImplDX9:Abandon); 1.92.8.2: no hold until a frame has rendered on a reset device; 1.92.8.1: CanHold/OnHold (see HOLD)
 mimgui._IMGUI_VERSION = '1.92.8'
 mimgui.DisableInput = false
 

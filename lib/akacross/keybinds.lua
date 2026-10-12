@@ -16,19 +16,10 @@
     Keys is the chord in press order; Types is per key, 'KeyDown' for the
     modifiers that must be held and the trigger type for the last one.
 
-    WIRING (both halves are required, and the entry owns them)
+    WIRING: through akacross.hotkeys' set (0.4.0), never by hand -
 
-        -- while the settings window is drawn
-        keybindsM.render(Keybinds, ROWS)
-
-        -- and, in the entry, so a press can reach the capture at all
-        function onWindowMessage(msg, wparam, lparam)
-            if msg == 256 or msg == 260 then
-                if keybindsM.isCapturing() and keybindsM.captureKey(wparam) then
-                    consumeWindowMessage(true, false)
-                end
-            end
-        end
+        bindSet:render()                                  -- the tab
+        if bindSet:message(msg, wparam) then return end   -- onWindowMessage
 
     The message hook is not optional: a settings window cannot see raw key
     messages, and polling isKeyDown in a render pass catches the click that
@@ -40,7 +31,7 @@
     settings window open cannot capture each other's keys.
 ]]
 
-local M = { _VERSION = '0.3.1' }
+local M = { _VERSION = '0.4.1' }  -- 0.4.1: a chord just bound settles until its keys are released (isSettling); 0.4.0: an armed rebind lapses once its editor is not drawn
 
 local imgui = require('akacross.mimgui')
 local scaleM = require('akacross.scale')
@@ -130,20 +121,72 @@ M.poller = hotkeys.poller
 local capturing = nil
 local capturePressed = {}
 
+--[[
+    AN ARMED REBIND LAPSES WHEN ITS EDITOR IS NOT DRAWN (0.4.0).
+
+    Every mod used to cancel by hand - on a tab change, on close, on reset, on
+    terminate - and the one it forgot left the editor eating the next key the
+    player pressed in game. render() stamps the clock; a capture whose editor
+    has not been drawn for LAPSE seconds is dropped the next time anything asks.
+]]
+local LAPSE = 0.5
+local lastDrawn = -math.huge
+local clock = os.clock
+local function lapse()
+    if capturing and clock() - lastDrawn > LAPSE then
+        capturing, capturePressed = nil, {}
+    end
+end
+--- Test seam: the clock lapse() reads.
+function M._setClock(fn) clock = fn or os.clock end
+
 local MODIFIERS = {[16]=true,[17]=true,[18]=true,[160]=true,[161]=true,
                    [162]=true,[163]=true,[164]=true,[165]=true}
 
 -- Declared here rather than beside pollMouseCapture, which is its other
 -- caller: a local defined after captureKey would resolve inside it as a nil
 -- global, and both capture paths have to end a chord the same way.
+--[[
+    THE PRESS THAT BINDS IS NOT A PRESS OF THE BIND (0.4.1).
+
+    The chord is complete on its last key's WM_KEYDOWN - and that key is
+    still down. The hotkey poller, free again now nothing is capturing, saw
+    the new chord pressed on that same frame and fired it: binding radio's
+    Menu key closed the menu the editor was in. The keys just bound settle
+    until every one of them is released (or SETTLE_MAX seconds pass, should a
+    release never be seen), and akacross.hotkeys fires nothing meanwhile.
+]]
+local SETTLE_MAX = 2
+local settling, settleUntil = nil, 0
+
 local function finishChord()
     local bind = capturing.bind
     bind.Keys, bind.Types = {}, {}
+    settling = {}
     for i, id in ipairs(capturePressed) do
         bind.Keys[i] = id
         bind.Types[i] = (i < #capturePressed) and 'KeyDown' or capturing.trigger
+        settling[i] = id
     end
+    settleUntil = clock() + SETTLE_MAX
     capturing, capturePressed = nil, {}
+end
+
+--- isSettling() -> true from the moment a chord is bound until its keys are
+--- all released: hotkeys fire nothing then (see above).
+function M.isSettling()
+    if not settling then return false end
+    local isDown = _G.isKeyDown
+    local held = clock() < settleUntil and type(isDown) == 'function'
+    if held then
+        held = false
+        for _, id in ipairs(settling) do
+            local ok, down = pcall(isDown, id)
+            if ok and down then held = true; break end
+        end
+    end
+    if not held then settling = nil end
+    return held
 end
 
 
@@ -152,6 +195,7 @@ end
 --- true when the key was taken, so the caller can swallow the message and stop
 --- it reaching the game.
 function M.captureKey(vkey)
+    lapse()
     if not capturing then return false end
 
     -- ESC abandons rather than binding: a bind that fired on ESC would be
@@ -233,11 +277,11 @@ local function pollMouseCapture()
     swallowClicks = true
 end
 
-function M.isCapturing() return capturing ~= nil end
+function M.isCapturing() lapse(); return capturing ~= nil end
 
 --- Abandon an armed rebind. For a window that is being closed out from under
 --- the editor, which would otherwise leave it eating keys.
-function M.cancel() capturing, capturePressed = nil, {} end
+function M.cancel() capturing, capturePressed, settling = nil, {}, nil end
 
 --[[
     render(binds, rows, extras)
@@ -255,6 +299,7 @@ function M.cancel() capturing, capturePressed = nil, {} end
     a shared row list can name a bind a given mod does not have.
 ]]
 function M.render(binds, rows, extras)
+    lastDrawn = clock()
     pollMouseCapture()
     style.section("Keybinds")
 

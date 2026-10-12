@@ -62,7 +62,7 @@
 ]]
 
 local claims = {}
-claims._VERSION = '0.2.0'
+claims._VERSION = '0.3.0'  -- 0.3.0: join{} - the CO-1 lines every mod carried, once
 -- The default for this library's `log` option: the script's logger
 -- (akacross.log, level read from each line's words), or print without it.
 local DEFAULT_LOG do
@@ -479,5 +479,89 @@ function claims.dump()
     table.sort(out, function(a, b) return a.claim < b.claim end)
     return out, state.degraded
 end
+
+-- ---------------------------------------------------------------------------
+-- join (0.3.0) - the CO-1 half of an entry, once
+-- ---------------------------------------------------------------------------
+--[[
+    Every mod that claims something carried the same lines and they had
+    drifted: an owns() wrapper copied into each entry, a refresh once at
+    startup in one, every two seconds in another and inside an unrelated
+    function in a third, onScriptLoad hooked by some and not others, and a
+    `claimsM and claimsM.setup` guard in the mods that loaded claims as an
+    optional dependency. Now:
+
+        local claimSet = claimsM.join{script = scriptName, supersedes = {'autobind'},
+                                      claims = {'gearbox.control', 'speedo.render'}, log = log}
+        if claimSet:owns('gearbox.control') then ... end
+        claimSet:want('badge.render', Badge.Enable[0])   -- a claim that follows a toggle
+        claimSet:tick()                                  -- main loop: refresh every 2 s
+        function onScriptLoad() claimSet:loaded() end    -- another script came up
+        claimSet:shutdown()                              -- onScriptTerminate
+
+    The degradation is the module's own: an unreadable registry resolves every
+    local claim to owned, so a mod that cannot coordinate still works alone.
+]]
+local REFRESH_EVERY = 2.0
+local Set = {}
+Set.__index = Set
+
+--- join{script, supersedes, priority, claims, log} -> the mod's claim set.
+function claims.join(cfg)
+    cfg = cfg or {}
+    claims.setup{script = cfg.script, supersedes = cfg.supersedes, priority = cfg.priority, log = cfg.log and cfg.log.line}
+    local s = setmetatable({wanted = {}, last = -math.huge, log = cfg.log}, Set)
+    for _, name in ipairs(cfg.claims or {}) do
+        claims.claim(name)
+        s.wanted[name] = true
+        local taken = claims.deferring(name)
+        if taken and s.log and s.log.info then s.log.info('%s owns %s; standing down', taken, name) end
+    end
+    return s
+end
+
+--- Do we own `name`? True when the registry cannot be read (degraded).
+function Set:owns(name)
+    local ok, result = pcall(claims.owns, name)
+    if not ok then return true end
+    return result and true or false
+end
+
+--- The script that owns `name` when it is not us, or nil.
+function Set:deferring(name) return claims.deferring(name) end
+
+--- Who owns `name` now (us included), or nil when nobody claims it - a
+--- resource whose claim is free is the caller's to restore.
+function Set:owner(name)
+    local ok, result = pcall(claims.owner, name)
+    return ok and result or nil
+end
+
+--- Claim `name` while `on`, release it otherwise (a claim that follows a
+--- setting: badge.render while the badge is enabled). Cheap to call per tick.
+function Set:want(name, on)
+    on = on and true or false
+    if (self.wanted[name] or false) == on then return end
+    self.wanted[name] = on
+    if on then claims.claim(name) else claims.release(name) end
+end
+
+--- Main loop: re-read the registry every two seconds (a file read), so a mod
+--- loaded or unloaded mid-session takes or hands back its claims promptly.
+function Set:tick()
+    local now = os.clock()
+    if now - self.last < REFRESH_EVERY then return end
+    self.last = now
+    pcall(claims.refresh)
+end
+
+--- onScriptLoad: another script came up, look now rather than in two seconds.
+function Set:loaded()
+    self.last = os.clock()
+    pcall(claims.refresh)
+end
+
+--- onScriptTerminate: drop our registry row rather than leave a dead claimant.
+function Set:shutdown() pcall(claims.shutdown) end
 
 return claims

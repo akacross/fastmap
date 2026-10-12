@@ -20,9 +20,30 @@
                    gets to it, and lets `name` be wanted again. Call it from
                    the main loop, never while a frame that drew it is being
                    built: the draw list holds the raw pointer.
+
+    0.3.0 - decode = {maxSize = n | function() return n end}: a PNG or JPEG
+    is decoded in the read lane (Windows Imaging Component), box-filtered
+    down to at most maxSize (a power of two) a side and handed over as an
+    uncompressed DDS. D3DX's own path decodes on the render thread, rounds up
+    to a power of two and builds a full mip chain: radio's 344 KB covers took
+    157 ms there (a frame-long hitch per cover); a DDS of the same tile takes
+    well under one. Each axis is scaled on its own, so the aspect is the
+    caller's to keep (UVs are normalised per axis). A file WIC cannot decode
+    goes to D3DX as before; the sync fallback never decodes.
 ]]
 
-local M = { _VERSION = '0.2.0' }
+--[[
+    0.3.1 - one reader lane per loader, fed over its linda, instead of a lane
+    per read. A finished lane keeps its thread's Lua state (and the bytes it
+    read) until the GC collects its handle, and the handle is a few bytes:
+    nothing in the Lua heap asks for that collection. fastmap streams map
+    tiles through here; with little else allocating, ~4 MB of address space
+    per read piled up until lanes' CreateThread failed with "Not enough
+    memory" and lanes aborted the game (sampcmd: __fastfail at
+    core.dll+0xFAC1, 26 s after spawning). 300 reads held 1.2 GB.
+]]
+
+local M = { _VERSION = '0.3.1' }
 -- Lines go to the script's logger (akacross.log: moonloader.log for warnings
 -- and errors, logs\akacross.log for info and above); plain print without it.
 local L do
@@ -43,10 +64,100 @@ local function defaultExists(path)
     return false
 end
 
+-- Image bytes -> an A8R8G8B8 DDS no larger than maxSize a side, or nil and
+-- why. Runs in the read lane: everything it needs is required here.
+local function decode(bytes, maxSize)
+    local ok, result = pcall(function()
+        local ffi = require('ffi')
+        pcall(ffi.cdef, [[
+            typedef struct { unsigned long d1; unsigned short d2, d3; unsigned char d4[8]; } AKX_WICGUID;
+            long __stdcall CoInitializeEx(void *, unsigned long);
+            void __stdcall CoUninitialize(void);
+            long __stdcall WICCreateImagingFactory_Proxy(unsigned int, void **);
+        ]])
+        local ole, wic = ffi.load('ole32'), ffi.load('windowscodecs')
+        -- vtable slot `index` of a COM object, called with the object first
+        local function call(obj, index, signature, ...)
+            local fn = ffi.cast('long (__stdcall *)(void *' .. signature .. ')', ffi.cast('void ***', obj)[0][index])
+            return fn(obj, ...)
+        end
+        local held, out = {}, ffi.new('void *[1]')
+        local function get(what, hr)
+            if hr < 0 then error(('%s (0x%08X)'):format(what, hr % 4294967296), 0) end
+            held[#held + 1] = out[0]
+            return out[0]
+        end
+        local initialized = ole.CoInitializeEx(nil, 0) >= 0
+        local done, pixels = pcall(function()
+            local factory = get('no WIC factory', wic.WICCreateImagingFactory_Proxy(0x237, out))
+            local stream = get('CreateStream failed', call(factory, 14, ', void **', out))
+            local buffer = ffi.new('uint8_t[?]', #bytes)
+            ffi.copy(buffer, bytes, #bytes)
+            local hr = call(stream, 16, ', void *, unsigned long', buffer, #bytes)   -- InitializeFromMemory
+            if hr < 0 then error('InitializeFromMemory failed', 0) end
+            local decoder = get('no decoder for it', call(factory, 4, ', void *, const void *, int, void **', stream, nil, 1, out))
+            local frame = get('GetFrame failed', call(decoder, 13, ', unsigned int, void **', 0, out))
+            local converter = get('CreateFormatConverter failed', call(factory, 10, ', void **', out))
+            local bgra = ffi.new('AKX_WICGUID', 0x6fddc324, 0x4e03, 0x4bfe, {0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x0f})
+            hr = call(converter, 8, ', void *, const AKX_WICGUID *, int, void *, double, int', frame, bgra, 0, nil, 0, 0)
+            if hr < 0 then error('conversion to BGRA failed', 0) end
+            local w, h = ffi.new('unsigned int[1]'), ffi.new('unsigned int[1]')
+            if call(converter, 3, ', unsigned int *, unsigned int *', w, h) < 0 then error('GetSize failed', 0) end
+            local sw, sh = tonumber(w[0]), tonumber(h[0])
+            if sw < 1 or sh < 1 or sw > 8192 or sh > 8192 then error(('%dx%d is out of range'):format(sw, sh), 0) end
+            local src = ffi.new('uint8_t[?]', sw * sh * 4)
+            hr = call(converter, 7, ', const void *, unsigned int, unsigned int, uint8_t *', nil, sw * 4, sw * sh * 4, src)
+            if hr < 0 then error('CopyPixels failed', 0) end
+            return {src = src, sw = sw, sh = sh}
+        end)
+        for i = #held, 1, -1 do call(held[i], 2, '') end   -- Release
+        if initialized then ole.CoUninitialize() end
+        if not done then error(pixels, 0) end
+        local src, sw, sh = pixels.src, pixels.sw, pixels.sh
+        -- each axis: the largest power of two within the source and maxSize
+        local function side(n) local p = 1; while p * 2 <= n and p * 2 <= maxSize do p = p * 2 end; return p end
+        local dw, dh = side(sw), side(sh)
+        local dst = ffi.new('uint8_t[?]', dw * dh * 4)
+        local xs = ffi.new('int32_t[?]', dw + 1)
+        for x = 0, dw do xs[x] = math.floor(x * sw / dw) end
+        -- an area average, colour weighted by alpha so clear pixels do not bleed
+        for y = 0, dh - 1 do
+            local y0, y1 = math.floor(y * sh / dh), math.floor((y + 1) * sh / dh)
+            for x = 0, dw - 1 do
+                local x0, x1 = xs[x], xs[x + 1]
+                local b, g, r, a = 0, 0, 0, 0
+                for yy = y0, y1 - 1 do
+                    local row = yy * sw * 4
+                    for xx = x0, x1 - 1 do
+                        local i = row + xx * 4
+                        local pa = src[i + 3]
+                        b, g, r, a = b + src[i] * pa, g + src[i + 1] * pa, r + src[i + 2] * pa, a + pa
+                    end
+                end
+                local o = (y * dw + x) * 4
+                if a > 0 then
+                    dst[o], dst[o + 1], dst[o + 2] = math.floor(b / a + 0.5), math.floor(g / a + 0.5), math.floor(r / a + 0.5)
+                end
+                dst[o + 3] = math.floor(a / ((y1 - y0) * (x1 - x0)) + 0.5)
+            end
+        end
+        local header = ffi.new('uint32_t[32]')
+        header[0], header[1], header[2] = 0x20534444, 124, 0x100F   -- 'DDS ', size, CAPS|HEIGHT|WIDTH|PITCH|PIXELFORMAT
+        header[3], header[4], header[5], header[7] = dh, dw, dw * 4, 1   -- one level
+        header[19], header[20], header[22] = 32, 0x41, 32                -- RGB | ALPHAPIXELS, 32 bits
+        header[23], header[24], header[25], header[26] = 0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000
+        header[27] = 0x1000                                              -- DDSCAPS_TEXTURE
+        return ffi.string(header, 128) .. ffi.string(dst, dw * dh * 4)
+    end)
+    if ok then return result end
+    return nil, tostring(result)
+end
+M._decode = decode   -- for the tests
+
 -- Runs in a lane (so it may use nothing but io and its arguments) and, handed
 -- a stand-in linda, as the sync fallback. A range read that comes up short is
 -- an error: a truncated pack must not hand the texture creator half a DDS.
-local function worker(linda, key, path, offset, size, maxBytes)
+local function worker(linda, key, path, offset, size, maxBytes, maxSize)
     local t0 = os.clock()
     local file, err = io.open(path, 'rb')
     if not file then linda:send(key, {error = tostring(err)}); return end
@@ -70,7 +181,30 @@ local function worker(linda, key, path, offset, size, maxBytes)
         linda:send(key, {error = ('file exceeds %d byte limit'):format(maxBytes)})
         return
     end
-    linda:send(key, {bytes = bytes, readMs = (os.clock() - t0) * 1000})
+    local readMs = (os.clock() - t0) * 1000
+    if maxSize and bytes:sub(1, 4) ~= 'DDS ' then
+        t0 = os.clock()
+        local dds, err = decode(bytes, maxSize)
+        local decodeMs = (os.clock() - t0) * 1000
+        -- what WIC cannot read still goes to D3DX, as before 0.3.0
+        linda:send(key, {bytes = dds or bytes, readMs = readMs, decodeMs = decodeMs, decodeError = err})
+        return
+    end
+    linda:send(key, {bytes = bytes, readMs = readMs})
+end
+
+-- The loader's reader lane: takes read requests off the linda in order and
+-- answers each on its own key, for as long as the script runs (lanes cancels
+-- it when the script's state closes; the wait wakes for that).
+local function reader(linda)
+    while true do
+        local _, request = linda:receive(1.0, 'read')
+        if request then
+            local ok, err = pcall(worker, linda, request.key, request.path, request.offset, request.size,
+                request.maxBytes, request.maxSize)
+            if not ok then linda:send(request.key, {error = tostring(err)}) end
+        end
+    end
 end
 
 function M.new(opts)
@@ -88,10 +222,11 @@ function M.new(opts)
         path = opts.path,
         ready = opts.ready or function() return true end,
         fetch = opts.fetch,
+        decode = type(opts.decode) == 'table' and opts.decode or nil,
         exists = opts.exists or defaultExists,
         debug = opts.debug or function(message) L.line(message) end,
         queue = {}, reading = {}, retiredReads = {}, pending = {}, failed = {}, fetching = {}, sequence = 0,
-        linda = nil, laneGen = nil,
+        linda = nil, laneGen = nil, reader = nil,
     }, Loader)
 end
 
@@ -120,7 +255,7 @@ function Loader:_startRead(name, path, offset, size)
             self.linda = lanes.linda()
             self.laneGen = lanes.gen('*', {
                 package = {path = package.path, cpath = package.cpath},
-            }, worker)
+            }, reader)
         end)
         if not ok then
             self.laneGen = false
@@ -128,13 +263,29 @@ function Loader:_startRead(name, path, offset, size)
         end
     end
 
-    if self.laneGen then
-        local ok, lane = pcall(self.laneGen, self.linda, readKey, path, offset, size, self.maxBytes)
-        if ok then self.reading[name] = {key = readKey, lane = lane}; return end
-        -- Once, not per texture: a loader streaming map tiles would say it a
-        -- hundred times. A lane that will not start does not start later.
-        self.laneGen = false
-        self.debug('texture loader: lane start failed, sync from now on (' .. tostring(err) .. ')')
+    -- a reader that died (it should not: each read is pcall'd) is replaced
+    local lane = self.reader
+    if lane and (lane.status == 'error' or lane.status == 'cancelled' or lane.status == 'done') then lane = nil end
+    if self.laneGen and not lane then
+        local ok, started = pcall(self.laneGen, self.linda)
+        if ok then
+            lane, self.reader = started, started
+        else
+            -- Once, not per texture: a loader streaming map tiles would say it a
+            -- hundred times. A lane that will not start does not start later.
+            self.laneGen = false
+            self.debug('texture loader: lane start failed, sync from now on (' .. tostring(started) .. ')')
+        end
+    end
+    if lane then
+        local maxSize = self.decode and self.decode.maxSize
+        if type(maxSize) == 'function' then maxSize = maxSize() end
+        maxSize = tonumber(maxSize)
+        if maxSize and maxSize < 1 then maxSize = nil end
+        self.linda:send('read', {key = readKey, path = path, offset = offset, size = size,
+            maxBytes = self.maxBytes, maxSize = maxSize})
+        self.reading[name] = {key = readKey, lane = lane}
+        return
     end
     if self.asyncOnly then
         self.failed[name] = true
@@ -202,7 +353,8 @@ function Loader:pump()
                 if not self.queue[name] or self.failed[name] then
                     -- cancelled while the lane was reading: drop the bytes
                 elseif value.bytes then
-                    self.pending[name] = {bytes = value.bytes, readMs = value.readMs or 0}
+                    self.pending[name] = {bytes = value.bytes, readMs = value.readMs or 0,
+                        decodeMs = value.decodeMs, decodeError = value.decodeError}
                 else
                     self.failed[name] = true
                     self.debug(('%s: read failed: %s'):format(name, tostring(value.error)))
@@ -236,8 +388,11 @@ function Loader:pump()
     local createMs = (os.clock() - t0) * 1000
     if ok and texture then
         self.textures[name] = texture
-        self.debug(('%s: read %.0f ms (%s), create %.0f ms, %.0f KB'):format(
-            name, data.readMs or 0, data.sync and 'sync' or 'worker', createMs, #data.bytes / 1024))
+        local decoded = ''
+        if data.decodeError then decoded = (', WIC: %s - D3DX'):format(data.decodeError)
+        elseif data.decodeMs then decoded = (', decode %.0f ms'):format(data.decodeMs) end
+        self.debug(('%s: read %.0f ms (%s)%s, create %.0f ms, %.0f KB'):format(
+            name, data.readMs or 0, data.sync and 'sync' or 'worker', decoded, createMs, #data.bytes / 1024))
     else
         self.failed[name] = true
         self.debug(('%s: texture creation failed after %.0f ms'):format(name, createMs))

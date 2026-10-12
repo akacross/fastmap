@@ -71,7 +71,8 @@
 ]]
 
 local window = {}
-window._VERSION = '0.7.0'
+window._VERSION = '0.10.2'  -- 0.10.2: spec.idle may be a function (Hz, or false); 0.10.1: displayHz() - the monitor's refresh rate, for a refresh that follows it; 0.10.0: layout edit - movable windows move and resize only while editing, locally (this mod) or globally (every mod); 0.9.2: a window is drawn on screen however its saved position reads (an onOpen that restores one opened autofps half off-screen at 2.0); the saved position itself is left alone; 0.9.1: menus have an idle rate (spec.idle, 15 Hz; false: every frame); 0.9.0: refresh, canHold(), hold(); 0.8.0: needsFrame(), onClose no longer runs when a window without onOpen opens; 0.7.1: per-window rows for akacross.perf
+window.IDLE_HZ = 15   -- an open menu's redraw rate while nobody touches it (spec.idle overrides)
 -- The default for this library's `log` option: the script's logger
 -- (akacross.log, level read from each line's words), or print without it.
 local DEFAULT_LOG do
@@ -207,8 +208,14 @@ function window.addEscape(armed, close)
     closers[#closers + 1] = {armed = armed, close = close}
 end
 
+local editEscape   -- the layout edit's closer, set in LAYOUT EDIT below
 local function escapeTarget()
     if gameOwnsEscape() then return nil end
+    -- an edit in progress is what Escape ends first, before any menu
+    if editEscape then
+        local ok, armed = pcall(editEscape.armed)
+        if ok and armed then return editEscape end
+    end
     for i = #closers, 1, -1 do
         local c = closers[i]
         local ok, armed = pcall(c.armed)
@@ -363,6 +370,7 @@ function window.new(cfg)
         log = cfg.log or DEFAULT_LOG,
         onError = cfg.onError,
         onTitleBar = cfg.onTitleBar,
+        owner = cfg.owner,   -- the mod's name, on its elements' tags in a global edit
         order = {},
         overlays = {},
         windows = {},
@@ -472,6 +480,10 @@ function Registry:add(name, spec)
          and math.abs(spec.layer) < math.huge),
         'akacross.window: ' .. name .. ' layer must be a finite number or a function')
 
+    if spec.movable then
+        assert(spec.dragging == nil, 'akacross.window: ' .. name .. ' is movable: the layout edit decides when it drags')
+        window._editables = (window._editables or 0) + 1
+    end
     self.order[#self.order + 1] = name
     local layer = spec.role == window.ROLE_OVERLAY and self.overlays or self.windows
     layer[#layer + 1] = name
@@ -707,6 +719,140 @@ function Registry:names()
     return out
 end
 
+--- needsFrame() -> true while there is something to draw or to finish: a
+--- visible window, one that closed and has not had its close edge yet (render
+--- runs onClose and retires its layer declaration), a toast, or addContent
+--- content. akacross.app skips the whole ImGui frame when it is false.
+function Registry:needsFrame()
+    if window.editBarVisible and window.editBarVisible() then return true end
+    for _, name in ipairs(self.order) do
+        local e = self.entries[name]
+        if e._wasVisible or self:visible(name) then return true end
+    end
+    return extraLayer() ~= nil
+end
+
+--[[
+    REFRESH (0.9.0). A window may say how often its content needs redrawing
+    while nobody interacts with it: spec.refresh = 20 (Hz), or a function
+    returning that (nil: every frame) - window.displayHz to follow the
+    monitor. canHold() is true while every visible
+    window has a refresh, nothing is opening or closing, there is no other content
+    (toasts, addContent), the frame is composited by the overlay host - which
+    paints the last one again (hold) - and the soonest refresh is not due.
+    akacross.app answers mimgui's CanHold with it, so a script whose screen
+    is a stats panel or a gauge renders 20 or 60 times a second, not 200+.
+]]
+local holdClock = os.clock
+
+--[[
+    DISPLAY HZ (0.10.1). The monitor's refresh rate, for a window whose content
+    moves with the game (fastmap's mini map): `refresh = window.displayHz`
+    redraws it once for every frame the screen can show, so no shown frame is
+    stale, and a game running faster than the screen does not redraw it for
+    frames nobody sees. EnumDisplaySettingsA(ENUM_CURRENT_SETTINGS) on the
+    primary display (user32, which LuaJIT's ffi.C carries on Windows), read
+    again at most every 5 s so a mode change is picked up; 60 where it cannot
+    be read (moondev on Linux) or reads 0/1 (the driver's default).
+]]
+local DISPLAY_FALLBACK_HZ, DISPLAY_REREAD_S = 60, 5
+local displayHzValue, displayHzAt, devmode = nil, -math.huge, nil
+
+function window.displayHz()
+    local now = holdClock()
+    if displayHzValue and now - displayHzAt < DISPLAY_REREAD_S then return displayHzValue end
+    displayHzAt = now
+    local hz
+    local okFfi, ffi = pcall(require, 'ffi')
+    if okFfi and ffi.os == 'Windows' then
+        pcall(ffi.cdef, 'int __stdcall EnumDisplaySettingsA(const char *device, unsigned long mode, void *devmode);')
+        local ok, v = pcall(function()
+            -- DEVMODEA is 156 bytes: dmSize (WORD) at 36, dmDisplayFrequency
+            -- (DWORD) at 120. A larger buffer, zeroed, with dmSize set.
+            devmode = devmode or ffi.new('uint8_t[256]')
+            ffi.fill(devmode, 256)
+            ffi.cast('uint16_t *', devmode + 36)[0] = 156
+            if ffi.C.EnumDisplaySettingsA(nil, 0xFFFFFFFF, devmode) == 0 then return nil end
+            return tonumber(ffi.cast('uint32_t *', devmode + 120)[0])
+        end)
+        if ok and type(v) == 'number' and v > 1 then hz = v end
+    end
+    displayHzValue = hz or DISPLAY_FALLBACK_HZ
+    return displayHzValue
+end
+
+function Registry:canHold(now)
+    if not self._composited or not self.layerClient or not self._renderedAt then return false end
+    -- editing: outlines, drags and wheel resizes follow the pointer every frame
+    if window.editing and window.editing() then return false end
+    local interval, any = math.huge, false
+    for _, name in ipairs(self.order) do
+        local e = self.entries[name]
+        local visible = self:visible(name)
+        if visible ~= (e._wasVisible or false) then return false end   -- an edge to run
+        if visible then
+            -- any role: nothing can be clicked or typed into while the cursor
+            -- is not wanted, which akacross.app checks before asking
+            if e._focusRequested then return false end
+            local hz = e.refresh
+            if type(hz) == 'function' then
+                local ok, v = pcall(hz)
+                hz = ok and v or nil
+            end
+            -- IDLE (0.9.1): a window that asks for the pointer - a menu - has
+            -- an idle rate even without a refresh: spec.idle (Hz), 15 when not
+            -- given, false for every frame; or a function returning one of
+            -- those (0.10.2 - window.displayHz behind a setting). akacross.app
+            -- holds it only while no mouse or key input arrived for a moment,
+            -- so it is drawn at full rate while used and at this rate while it
+            -- just sits open.
+            local ac = e.allowCursor
+            local idle = e.idle
+            if type(idle) == 'function' then
+                local ok, v = pcall(idle)
+                -- not `ok and v or nil`: that turns an answer of false
+                -- (every frame) into nil (the default rate)
+                if ok then idle = v else idle = nil end
+            end
+            if hz == nil and idle ~= false and (ac == true or ((type(ac) == 'cdata' or type(ac) == 'table') and ac[0])) then
+                hz = tonumber(idle) or window.IDLE_HZ
+            end
+            if type(hz) ~= 'number' or hz <= 0 then return false end
+            if 1 / hz < interval then interval = 1 / hz end
+            any = true
+        end
+    end
+    if not any or extraLayer() ~= nil then return false end
+    return ((now or holdClock()) - self._renderedAt) < interval
+end
+
+--- pointerOver(x, y, margin) -> true when a screen point is over (or within
+--- `margin` pixels of) one of this registry's visible windows, as last placed.
+--- akacross.app asks it before holding under somebody else's pointer: the
+--- window about to be clicked renders, the rest keep their rate.
+function Registry:pointerOver(x, y, margin)
+    margin = margin or 0
+    for _, name in ipairs(self.order) do
+        local e = self.entries[name]
+        if self:visible(name) then
+            local r = self:_screenRect(e)
+            if x >= r.x - margin and x < r.x + r.w + margin
+               and y >= r.y - margin and y < r.y + r.h + margin then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+--- hold() -> true when the overlay host paints the last frame again.
+function Registry:hold()
+    local client = self.layerClient
+    if not (client and client.hold) then return false end
+    local ok, held = pcall(client.hold, client)
+    return ok and held == true
+end
+
 -- visible(name) -> bool. The single predicate behind both render and cursor.
 function Registry:visible(name)
     local e = self.entries[name]
@@ -715,6 +861,16 @@ function Registry:visible(name)
     if not ok then
         self.log(('akacross.window: %s conditions error: %s'):format(name, tostring(result)))
         return false
+    end
+    -- whileEditing: shown while editing even when it would be hidden (a feed
+    -- with nothing in it, a gauge while on foot), so it can still be placed
+    if not result and e.movable and e.whileEditing and window.editing() then
+        local w = e.whileEditing
+        if type(w) == 'function' then
+            local okW, v = pcall(w)
+            w = okW and v
+        end
+        if w then return true end
     end
     return result and true or false
 end
@@ -844,26 +1000,27 @@ end
     grown - can strand a window off-screen with its titlebar unreachable. Uses
     the same box math as the drag clamp so the two agree.
 ]]
+-- Clamps `out` (default: the entry's own pos) so the window's box is on screen.
+local function clampEntry(sr, e, out)
+    -- same rect the drag uses, so the two agree on an auto-resize window
+    local pos, size, pivot = e.pos, dragRect(e), e.pivot
+    if not (sr and pos and size and pivot) then return end
+    out = out or pos
+    local border = (e.borderSize and e.borderSize[0]) or 0
+    local w = size.x > 0 and size.x or 0
+    local h = size.y > 0 and size.y or 0
+    local boxX = pos.x - w * pivot.x
+    local boxY = pos.y - h * pivot.y
+    local maxX = math.max(border / 2, sr.x - w - border / 2)
+    local maxY = math.max(border / 2, sr.y - h - border / 2)
+    if boxX < border / 2 then boxX = border / 2 elseif boxX > maxX then boxX = maxX end
+    if boxY < border / 2 then boxY = border / 2 elseif boxY > maxY then boxY = maxY end
+    out.x = boxX + w * pivot.x
+    out.y = boxY + h * pivot.y
+end
+
 function Registry:clamp()
-    local sr = self.screenRes
-    for _, name in ipairs(self.order) do
-        local e = self.entries[name]
-        -- same rect the drag uses, so the two agree on an auto-resize window
-        local pos, size, pivot = e.pos, dragRect(e), e.pivot
-        if pos and size and pivot then
-            local border = (e.borderSize and e.borderSize[0]) or 0
-            local w = size.x > 0 and size.x or 0
-            local h = size.y > 0 and size.y or 0
-            local boxX = pos.x - w * pivot.x
-            local boxY = pos.y - h * pivot.y
-            local maxX = math.max(border / 2, sr.x - w - border / 2)
-            local maxY = math.max(border / 2, sr.y - h - border / 2)
-            if boxX < border / 2 then boxX = border / 2 elseif boxX > maxX then boxX = maxX end
-            if boxY < border / 2 then boxY = border / 2 elseif boxY > maxY then boxY = maxY end
-            pos.x = boxX + w * pivot.x
-            pos.y = boxY + h * pivot.y
-        end
-    end
+    for _, name in ipairs(self.order) do clampEntry(self.screenRes, self.entries[name]) end
     return self
 end
 
@@ -872,14 +1029,24 @@ function Registry:_placeWindow(name, e)
     local dragging = self:_draggable(e)
     local border = (e.borderSize and e.borderSize[0]) or 0
     local titlebar = (e.titlebarHeight and e.titlebarHeight[0]) or -1
+    -- Drawn on screen every frame, not only after buildSizes: an onOpen that
+    -- restores a saved position (autofps) lands after that clamp, and a window
+    -- grown with the UI scale opened with its close button off-screen. Only
+    -- what is DRAWN is clamped, and dragged from: an auto-resize window that
+    -- grows for a moment near an edge (radio's volume row) would otherwise be
+    -- pushed for good. A drag writes the position it ends at.
+    local shown = e._shownPos or imgui.ImVec2(0, 0)
+    e._shownPos = shown   -- kept: _startDrag tests the box where it is drawn
+    shown.x, shown.y = e.pos.x, e.pos.y
+    clampEntry(self.screenRes, e, shown)
     local moved, posX, posY = imgui_funcs.handleWindowDragging(
-        name, e.pos, dragRect(e), e.pivot, border,
+        name, shown, dragRect(e), e.pivot, border,
         self.mousePos, self.screenRes, dragging, titlebar, false)
     if moved then
-        e.pos.x = posX
-        e.pos.y = posY
+        e.pos.x, e.pos.y = posX, posY
+        shown.x, shown.y = posX, posY
     end
-    imgui.SetNextWindowPos(e.pos, imgui.Cond.Always, e.pivot)
+    imgui.SetNextWindowPos(shown, imgui.Cond.Always, e.pivot)
     -- A still-zero size means nobody has measured this window: either its
     -- sizer has not run, or it is an AlwaysAutoResize window whose size ImGui
     -- owns. Forcing Always in that case fights the auto-fit, so leave it.
@@ -901,6 +1068,7 @@ end
     safe answer, and moving it on an error is not.
 ]]
 function Registry:_draggable(e)
+    if e.movable then return window.editing() end
     local d = e.dragging
     if d == nil then return false end
     if type(d) == 'function' then
@@ -966,7 +1134,7 @@ function Registry:_startDrag(name, e)
     end
     if not canStart then return end
     local _, _, _, started = imgui_funcs.handleWindowDragging(
-        name, e.pos, dragRect(e), e.pivot, (e.borderSize and e.borderSize[0]) or 0,
+        name, e._shownPos or e.pos, dragRect(e), e.pivot, (e.borderSize and e.borderSize[0]) or 0,
         self.mousePos, self.screenRes, true,
         (e.titlebarHeight and e.titlebarHeight[0]) or -1, true)
     if started and e.role == window.ROLE_WINDOW then imgui.SetWindowFocus() end
@@ -1017,7 +1185,12 @@ end
     its style pops, because ImGui state is global to the frame and leaking it
     would corrupt every window drawn after this one.
 ]]
+-- akacross.perf, resolved on the first draw (require, not package.loaded:
+-- moondev keeps each script's modules apart from it). false = not installed.
+local perfModule
+
 function Registry:render()
+    self._renderedAt = holdClock()
     local drawn = 0
     local focusedThisFrame, clickedThisFrame, requestedThisFrame
     -- Any button, so a right-click on a menu raises it like a left-click does.
@@ -1065,7 +1238,10 @@ function Registry:render()
                     -- stay below.
                     e._focusRequested = true
                 end
-                local hook = isVisible and e.onOpen or e.onClose
+                -- not `isVisible and e.onOpen or e.onClose`: with no onOpen
+                -- that ran onClose when the window OPENED
+                local hook
+                if isVisible then hook = e.onOpen else hook = e.onClose end
                 if hook then
                     local ok, err = pcall(hook, name)
                     if not ok then
@@ -1096,7 +1272,14 @@ function Registry:render()
                     if e.role == window.ROLE_WINDOW then requestedThisFrame = name end
                 end
 
-                local opened = imgui.Begin(name, e.open, e.flags)
+                local flags = e.flags
+                local editingThis = e.movable and window.editing()
+                if editingThis and e.role == window.ROLE_WINDOW then
+                    -- a window that ignores the mouse in play takes it while
+                    -- editing, or it could not be grabbed
+                    flags = bit.band(flags, bit.bnot(imgui.WindowFlags.NoMouseInputs or 0))
+                end
+                local opened = imgui.Begin(name, e.open, flags)
 
                 -- Record what ImGui actually made this window, so an
                 -- auto-resize window has a drag box next frame. Valid between
@@ -1114,7 +1297,19 @@ function Registry:render()
                         pcall(self.onTitleBar, name, title)
                     end
                     if e.draw then
+                        -- akacross.perf, when this state loaded it and /perf is on:
+                        -- one row per window, nested under the frame's event
+                        if perfModule == nil then
+                            local ok, p = pcall(require, 'akacross.perf')
+                            perfModule = ok and type(p) == 'table' and p or false
+                        end
+                        local perf, pt, pm = perfModule, nil, nil
+                        if perf and perf.on then pt, pm = perf.begin() end
                         local ok, err = pcall(e.draw)
+                        if pt then
+                            e._perfKey = e._perfKey or ('ui:' .. name)
+                            perf.finish(e._perfKey, pt, pm, true)
+                        end
                         if not ok then
                             if self.onError then
                                 pcall(self.onError, name, err)
@@ -1125,6 +1320,7 @@ function Registry:render()
                     end
                     drawn = drawn + 1
                 end
+                if editingThis then self:_drawEditFrame(name, e) end
                 self:_startDrag(name, e)
                 if e.role == window.ROLE_WINDOW
                     and imgui.IsWindowFocused(imgui.FocusedFlags.RootAndChildWindows) then
@@ -1178,6 +1374,8 @@ function Registry:render()
         self:_bumpFocus()
     end
     self.focused = focusedThisFrame
+    self:_editWheel()
+    self:_drawEditBar()
     self:_wireCompositor()
     -- Resolve Escape only after this frame has replaced the cached focus. This
     -- removes the one-frame click/drag race where the previously focused menu
@@ -1264,6 +1462,217 @@ function window.textInputActive()
 end
 
 --[[
+    LAYOUT EDIT (0.10.0)
+
+    On-screen elements - the windows a mod adds with `movable = true`, and any
+    editor of its own it declares with addEditable - are moved and resized only
+    while the layout is being edited, never by a stray click in play. Two ways:
+
+        local   this mod's elements, from its Interface tab (Edit layout)
+        global  every mod's at once, from any mod's Interface tab (Edit all)
+                or the overlay host's /layout
+
+    The global switch is a process environment variable, the way the text-input
+    tick above is shared: every Lua state reads the same block, no host needed,
+    and the game's exit ends it. Without kernel32 (moondev) it is this state's.
+
+    While editing, a movable window takes the pointer and holds the player
+    still, shows an outline and its name, drags from anywhere that is not a
+    control, and resizes with the wheel when it has `resize`:
+
+        resize = {get = function() return cdata end | cdata,   -- a float[1]
+                  min = 0.5, max = 2.5, step = 0.05,
+                  onChange = fn,     -- every notch (geometry)
+                  onCommit = fn}     -- once the wheel rests (a font re-bake)
+
+    `whileEditing = true` (or a function) shows it while editing even when its
+    conditions say no (a gauge while on foot), so it can still be placed. Escape ends an
+    edit before it closes any menu; the mod that started it draws a Done bar.
+]]
+window.EDIT_VAR = 'AKACROSS_LAYOUT_EDIT'
+local editLocal, editStarter, editFallback = false, false, false
+local editPolledAt, editPolled, editBuf = -1, false, nil
+local EDIT_POLL = 0.1
+
+local function readGlobalEdit()
+    local c = kernel32()
+    if not c then return editFallback end
+    editBuf = editBuf or require('ffi').new('char[4]')
+    local n = tonumber(c.GetEnvironmentVariableA(window.EDIT_VAR, editBuf, 4))
+    return n == 1 and editBuf[0] == 49   -- "1"
+end
+
+--- Every mod's layout is being edited (polled at most ten times a second).
+function window.globalEditing()
+    local now = os.clock()
+    if now - editPolledAt >= EDIT_POLL or now < editPolledAt then
+        editPolledAt = now
+        local ok, v = pcall(readGlobalEdit)
+        editPolled = ok and v == true
+    end
+    return editPolled
+end
+function window.localEditing() return editLocal end
+--- This mod's on-screen elements move and resize right now.
+function window.editing() return editLocal or window.globalEditing() end
+--- 'global', 'local' or nil.
+function window.editScope()
+    if window.globalEditing() then return 'global' end
+    return editLocal and 'local' or nil
+end
+
+--- setEditing('local' | 'global', on). setEditing(nil, false) ends both.
+function window.setEditing(scope, on)
+    on = on and true or false
+    if scope == nil or scope == 'local' then editLocal = scope == 'local' and on end
+    if scope == nil or scope == 'global' then
+        if scope == 'global' or window.globalEditing() then
+            local c = kernel32()
+            if c then pcall(c.SetEnvironmentVariableA, window.EDIT_VAR, on and '1' or '0') end
+            editFallback = scope == 'global' and on
+            editPolled, editPolledAt = scope == 'global' and on, os.clock()
+            editStarter = scope == 'global' and on
+        end
+    end
+end
+
+--- An on-screen editor of the mod's own that follows the layout edit (hud's
+--- text elements, autobind's boxes, the badge): counts as editable, so the
+--- Interface tab offers the buttons, and keeps the pointer up while editing.
+function window.addEditable()
+    window._editables = (window._editables or 0) + 1
+    window._customEditors = (window._customEditors or 0) + 1
+end
+function window.hasEditables() return (window._editables or 0) > 0 end
+
+--- The Done bar shows in the mod that is editing alone, or that started a
+--- global edit (the overlay host's banner names /layout for the rest).
+function window.editBarVisible()
+    if editLocal then return true end
+    return editStarter and window.globalEditing()
+end
+
+editEscape = {
+    armed = function() return window.editing() end,
+    close = function() window.setEditing(nil, false) end,
+}
+
+-- The edit colours: one amber for every mod, so a global edit reads as one tool.
+local EDIT_LINE, EDIT_FILL, EDIT_TAG, EDIT_INK = 0xFF2EB8F2, 0x182EB8F2, 0xE6141820, 0xFFFFFFFF
+local ea, eb = imgui.ImVec2(0, 0), imgui.ImVec2(0, 0)
+local function editRect(dl, x1, y1, x2, y2, col)
+    ea.x, ea.y, eb.x, eb.y = x1, y1, x2, y2
+    dl:AddRectFilled(ea, eb, col)
+end
+
+local function resizeVar(e)
+    local r = e.resize
+    if not r then return nil end
+    local v = r.get
+    if type(v) == 'function' then
+        local ok, got = pcall(v)
+        v = ok and got or nil
+    end
+    return v
+end
+
+--- Inside the window, after its content: the outline and the name tag.
+function Registry:_drawEditFrame(name, e)
+    local okDl, dl = pcall(imgui.GetForegroundDrawList)
+    if not okDl or dl == nil then return end
+    local p, sz = imgui.GetWindowPos(), imgui.GetWindowSize()
+    local x1, y1, x2, y2 = p.x, p.y, p.x + sz.x, p.y + sz.y
+    local t = math.max(1, math.floor((scaleM and scaleM.f(2) or 2) + 0.5))
+    editRect(dl, x1, y1, x2, y2, EDIT_FILL)
+    editRect(dl, x1, y1, x2, y1 + t, EDIT_LINE)
+    editRect(dl, x1, y2 - t, x2, y2, EDIT_LINE)
+    editRect(dl, x1, y1, x1 + t, y2, EDIT_LINE)
+    editRect(dl, x2 - t, y1, x2, y2, EDIT_LINE)
+    local label = e.label or name
+    if window.globalEditing() and self.owner then label = self.owner .. '  ' .. label end
+    local v = resizeVar(e)
+    if v then label = ('%s  %d%%'):format(label, math.floor(v[0] * 100 + 0.5)) end
+    local ts = imgui.CalcTextSize(label)
+    local pad = t * 2
+    -- above the box when there is room, inside its top edge when not
+    local ty = y1 - ts.y - pad * 2
+    if ty < 0 then ty = y1 + t end
+    editRect(dl, x1, ty, x1 + ts.x + pad * 2, ty + ts.y + pad * 2, EDIT_TAG)
+    ea.x, ea.y = x1 + pad, ty + pad
+    dl:AddText(ea, EDIT_INK, label)
+end
+
+--- The wheel over a resizable element while editing: the topmost one under
+--- the pointer, on this mod's side of anything another mod draws above it.
+function Registry:_editWheel()
+    local now = os.clock()
+    -- a resize commits once the wheel has rested
+    for _, name in ipairs(self.order) do
+        local e = self.entries[name]
+        if e._resizeAt and now - e._resizeAt > 0.35 then
+            e._resizeAt = nil
+            if e.resize.onCommit then pcall(e.resize.onCommit) end
+        end
+    end
+    if not window.editing() then return end
+    local okIo, io = pcall(imgui.GetIO)
+    local wheel = okIo and io ~= nil and io.MouseWheel or 0
+    if wheel == 0 then return end
+    local mp = self.mousePos
+    if not mp then return end
+    local client = self.layerClient
+    if client and client.coveredAt then
+        local ok, covered = pcall(client.coveredAt, client, mp.x, mp.y)
+        if ok and covered then return end
+    end
+    for i = #self.drawOrder, 1, -1 do
+        local name = self.drawOrder[i]
+        local e = self.entries[name]
+        if e._wasVisible then
+            local shown = e._shownPos or e.pos
+            local size = dragRect(e)
+            local x0, y0 = shown.x - size.x * e.pivot.x, shown.y - size.y * e.pivot.y
+            if mp.x >= x0 and mp.x < x0 + size.x and mp.y >= y0 and mp.y < y0 + size.y then
+                -- a menu of ours over it takes its own wheel (a list scrolls)
+                if not e.movable then return end
+                local v = resizeVar(e)
+                if not v then return end
+                local r = e.resize
+                local step = r.step or 0.05
+                local value = math.max(r.min or 0.5, math.min(r.max or 2.5, v[0] + (wheel > 0 and step or -step)))
+                value = math.floor(value / step + 0.5) * step
+                if value ~= v[0] then
+                    v[0] = value
+                    if r.onChange then pcall(r.onChange) end
+                    e._resizeAt = now
+                end
+                return
+            end
+        end
+    end
+end
+
+local barFlags
+--- The Done bar, top centre, in the mod that is editing alone or started it.
+function Registry:_drawEditBar()
+    if not window.editBarVisible() then return end
+    local sr = self.screenRes
+    local f = imgui.WindowFlags
+    barFlags = barFlags or (f.NoTitleBar + f.NoResize + f.NoMove + f.NoCollapse + f.NoSavedSettings
+        + f.AlwaysAutoResize + f.NoFocusOnAppearing + (f.NoNav or 0))
+    ea.x, ea.y = sr.x / 2, (scaleM and scaleM.f(46) or 46)
+    eb.x, eb.y = 0.5, 0
+    imgui.SetNextWindowPos(ea, imgui.Cond.Always, eb)
+    if imgui.Begin('##akacrossLayoutEdit', nil, barFlags) then
+        local scope = window.globalEditing() and 'every mod' or (self.owner or 'this mod')
+        imgui.Text(('Editing the layout of %s'):format(scope))
+        imgui.TextDisabled('Drag an outlined element to move it, scroll over it to resize. Escape also finishes.')
+        if imgui.Button('Done##akacrossLayoutEdit') then window.setEditing(nil, false) end
+    end
+    imgui.End()
+end
+
+--[[
     attachCursor(cursorM, prefix) -> registry
 
     Register every window as a cursor/input consumer. The condition is exactly
@@ -1286,11 +1695,24 @@ function Registry:attachCursor(cursorM, prefix)
         end
         cursorM.register(prefix .. ':' .. name, {
             condition = function() return self:visible(name) end,
-            cursor = function() return e.allowCursor and e.allowCursor[0] or false end,
+            -- a movable window wants the pointer, and holds the player still
+            -- (the wheel resizes instead of switching weapons), while editing
+            cursor = function()
+                if e.movable and window.editing() then return true end
+                return e.allowCursor and e.allowCursor[0] or false
+            end,
             input = input,
-            lock = function() return e.lockPlayer and e.lockPlayer[0] or false end,
+            lock = function()
+                if e.movable and window.editing() then return true end
+                return e.lockPlayer and e.lockPlayer[0] or false
+            end,
         })
     end
+    -- the Done bar, and editing with nothing of ours on screen (hud's editor)
+    cursorM.register(prefix .. ':layoutEdit', {
+        condition = function() return window.editBarVisible() or (window.editing() and (window._customEditors or 0) > 0) end,
+        cursor = true, input = true, lock = true,
+    })
     return self
 end
 

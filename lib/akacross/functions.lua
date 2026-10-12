@@ -1,5 +1,5 @@
 local extra_funcs = {}
-extra_funcs._VERSION = '0.2.1'  -- 0.2.0: setBuffer, the one safe string-into-char-buffer write
+extra_funcs._VERSION = '0.2.2'  -- 0.2.0: setBuffer, the one safe string-into-char-buffer write
 -- Lines go to the script's logger (akacross.log: moonloader.log for warnings
 -- and errors, logs\akacross.log for info and above); plain print without it.
 local L do
@@ -13,6 +13,23 @@ local logReconnect do
     local ok, logM = pcall(require, 'akacross.log')
     logReconnect = (ok and type(logM) == 'table' and logM.scope) and logM.scope('reconnect') or L
 end
+
+--[[
+    The libraries this file uses, required HERE rather than read as globals.
+
+    0.2.1 and earlier found `ffi`, `mem` and `vk` in _G, which only exists in
+    mods that load their dependencies with `globals = true` (hud, autobind).
+    Any other mod died on first use - keybinds' editor on every frame, in
+    setBuffer. moondev publishes _G.ffi itself, so it never showed there.
+
+    Still read from _G, because they are entry state rather than libraries:
+    `imgui` (getDownKeys, deepCopyCdata), `ped` and `h` (reloadWeapon,
+    findPlayer, sampGetPlayerIdByNickname).
+]]
+local ffi = require('ffi')
+local okMem, mem = pcall(require, 'memory')  -- MoonLoader native; absent under host luajit
+if not okMem then mem = nil end
+local vk = require('vkeys')
 
 extra_funcs.__index = extra_funcs
 

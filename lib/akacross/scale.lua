@@ -24,7 +24,7 @@
     load-time constants and explicit rebuilds only.
 ]]
 
-local M = { _VERSION = '0.1.2' }
+local M = { _VERSION = '0.1.3' }  -- 0.1.3: the font floor is 6 px, so every mod's menu face (12-14 px) shrinks with the slider all the way to 0.5
 -- Lines go to the script's logger (akacross.log: moonloader.log for warnings
 -- and errors, logs\akacross.log for info and above); plain print without it.
 local L do
@@ -53,8 +53,13 @@ local ABS_MIN, ABS_MAX = 0.5, 5.0
 
 -- Readability floor: a baked font glyph never drops below this many physical
 -- pixels. Only bites below a 1.0x factor (a sub-1 user scale), and is a no-op
--- at the common factor >= 1.0 (the smallest design font is 8px).
-local MIN_FONT_PX = 8
+-- at the common factor >= 1.0 (the smallest design font is 8px). 6 is the
+-- smallest menu face (autobind's 12 px) at the slider's 0.5 minimum: at 8 the
+-- faces stopped shrinking (14 px at 0.57, 12 px at 0.67) while every widget
+-- kept going, so text outgrew its boxes (combo labels and autobind's tabs cut
+-- off) and the menus never got as small as asked. Only the small secondary
+-- faces (8-11 px) still clamp.
+local MIN_FONT_PX = 6
 
 local userMult = 1.0    -- Settings "UI scale" slider (1.0 = auto only)
 local dpi      = 1.0    -- OS DPI from mimgui.GetDpiScale(); folded in at init

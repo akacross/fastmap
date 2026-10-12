@@ -12,7 +12,7 @@
     autobind; the entry owns them.
 ]]
 
-local M = { _VERSION = '0.3.0' }
+local M = { _VERSION = '0.3.2', _COMPAT = '0.3.1' }  -- 0.3.2: Match Refresh Rate (both map tabs); 0.3.1: the keybind re-exports went to the entry's bind set
 
 local ffi = require('ffi')
 local imgui = require('akacross.mimgui')
@@ -52,15 +52,8 @@ end
 -- ---------------------------------------------------------------------------
 -- Keybinds
 -- ---------------------------------------------------------------------------
--- The editor itself is akacross.keybinds now - `driving` needed the identical
--- thing for its shift keys, and it never knew anything about maps. Re-exported
--- under the old names so the entry's call sites are unchanged.
-local keybindsM = require('akacross.keybinds')
-
-M.captureKey = keybindsM.captureKey
-M.captureMessage = keybindsM.captureMessage
-M.isCapturing = keybindsM.isCapturing
-M.renderKeybinds = keybindsM.render
+-- The editor and its capture are the entry's bind set (akacross.hotkeys) now;
+-- only the map key's mode, drawn under its rows, lives here.
 
 --- The map key's hold-vs-toggle mode. Lives here so the entry stays free of
 --- imgui calls; the entry passes its FastMap config table in.
@@ -154,6 +147,15 @@ end
     the fold and the two "Icon scale" / "Border thickness" / "Icon padding" rows
     read as duplicates rather than as different maps.
 ]]
+-- One switch for both maps, offered on both tabs: the mini map's redraw
+-- rate (60) and the full map's while it sits open (30) follow the monitor.
+local function matchRefreshToggle(id)
+    style.toggle('Match Refresh Rate', id, FastMap.MatchRefresh, 1)
+    imgui_funcs.CustomTooltip("Redraw the mini map, and the full map while it sits open, at your monitor's refresh rate\n"
+        .. "instead of 60 and 30 times a second. Smoother on a 120 or 144 Hz screen, for a little frame time\n"
+        .. "(about 0.15 ms a frame at 144 Hz for the mini map). No difference on a 60 Hz screen.\nThe same switch as on the other map tab.")
+end
+
 local function renderFullMapSettings()
     style.section("Full Map")
     style.toggle('Enable', 'FastMap', FastMap.Enable, 1)
@@ -164,6 +166,7 @@ local function renderFullMapSettings()
     imgui_funcs.CustomTooltip("Pin markers that fall outside the view to the edge instead of letting them disappear.")
     style.toggle('Circle', 'FastMapCircle', FastMap.Circle, 4)
     imgui_funcs.CustomTooltip("Round the map all the way: the frame becomes the largest circle that fits, centred, with the leftover margin down the long side. Overrides Rounding.")
+    matchRefreshToggle('FastMapMatchRefresh')
 
     style.labelled("Icon scale")
     if imgui.SliderFloat("##FastMapIconScale", FastMap.IconScale, 0.25, 6.0, "%.2fx") then
@@ -221,6 +224,7 @@ local function renderMiniMapSettings()
     imgui_funcs.CustomTooltip("Pin off-view markers to the edge of the mini map.")
     style.toggle('Circle', 'MiniMapCircle', FastMap.MiniMapCircle, 4)
     imgui_funcs.CustomTooltip("Round the mini map all the way: the largest circle that fits, which at the default square size is the whole widget. Overrides Rounding.")
+    matchRefreshToggle('MiniMapMatchRefresh')
 
     style.labelled("Icon scale")
     if imgui.SliderFloat("##MiniMapIconScale", FastMap.MiniMapIconScale, 0.25, 6.0, "%.2fx") then
