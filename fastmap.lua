@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: GPL-3.0-or-later
 script_name("fastmap")
 script_description("Full-screen world map, minimap and a path-node GPS router.")
-script_version("0.2.4")
+script_version("0.2.5")
 script_authors("akacross")
 script_url("https://gitlab.com/akacross/fastmap")
 
@@ -1033,6 +1033,10 @@ local seedMiniMapIconSizes = false
 -- The in-game changelog (META-4), newest first: /fastmap version and the
 -- "updated to" notice read it. Player-facing lines only.
 local CHANGELOG = {
+    ["0.2.5"] = {
+        "Switching a detail pack on or off, installing one or removing one no longer frees its tiles while the screen may still be showing them (a possible graphics crash).",
+        "/fastmap version shows this list.",
+    },
     ["0.2.4"] = {
         "The detail tiles are optional upgrades: Interface tab > Detail tiles downloads each pack only when you press Download, with its progress, and checks it before using it. Nothing is downloaded on its own any more; the base maps still are.",
         "Each detail pack has its own switch, and a downloaded pack can be removed again. A pack you already have keeps working.",
