@@ -25,6 +25,11 @@ The 39 MB of map atlases are **not** in the archive - the mod downloads them
 into `resource/fastmap/` on first run. Until they arrive the map draws its
 vector layers (turfs, route, compass) over an empty background.
 
+Sharper **detail tiles** for close zoom are optional: Interface tab > Detail
+tiles downloads each pack (drawn map 512 px, satellite 512 px and 1024 px;
+24 to 96 MB) only when you press Download, checks it, and gives each its own
+switch.
+
 Needs MoonLoader 026, or 027+ with an external `memory.lua`.
 
 ## Commands

@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: GPL-3.0-or-later
 script_name("fastmap")
 script_description("Full-screen world map, minimap and a path-node GPS router.")
-script_version("0.2.3")
+script_version("0.2.4")
 script_authors("akacross")
 script_url("https://gitlab.com/akacross/fastmap")
 
@@ -107,8 +107,10 @@ local DEPENDENCIES = {
     a changed atlas is fetched.
 
     The HD map is `lazy`: 11 MB that only matters once someone turns HD on.
-    So are the detail packs (fastmap.tiles): each is fetched the first time the
-    map is zoomed in far enough to want it, and the HD ones only with HD on.
+
+    The detail packs (fastmap.tiles) are NOT here since 0.2.4: they are
+    optional upgrades the player downloads from Interface > Detail tiles, and
+    an asset in this table is the updater's to fetch. See TILE_PACKS.
 ]]
 local ASSETS = {
     {
@@ -136,21 +138,27 @@ local ASSETS = {
             url = 'https://gitlab.com/akacross/assets/-/raw/main/sa_map_hd.png',
         },
     },
-    {
-        path = 'fastmap/sa_map_tiles_512.pak',
-        url = 'https://gitlab.com/akacross/assets/-/raw/main/sa_map_tiles_512.pak',
-        lazy = true,
-    },
-    {
-        path = 'fastmap/sa_map_hd_tiles_512.pak',
-        url = 'https://gitlab.com/akacross/assets/-/raw/main/sa_map_hd_tiles_512.pak',
-        lazy = true,
-    },
-    {
-        path = 'fastmap/sa_map_hd_tiles_1024.pak',
-        url = 'https://gitlab.com/akacross/assets/-/raw/main/sa_map_hd_tiles_1024.pak',
-        lazy = true,
-    },
+}
+
+--[[
+    THE DETAIL PACKS: upgrades, downloaded only when the player starts one
+    (Interface > Detail tiles), each with its own switch. Nothing fetches them
+    on its own - not the updater (they are not in ASSETS), not the map. The
+    size and SHA-256 are the published bytes': a download is checked against
+    both before it replaces anything, and a pack whose bytes are not these
+    shows as having an update. The 1024 px pack is over GitLab's file limit, so
+    it is served from akacross.com.
+]]
+local TILE_PACKS = {
+    {key = 'mapTiles512', toggle = 'TilesMap512', label = 'Drawn map, 512 px', hd = false,
+     url = 'https://gitlab.com/akacross/assets/-/raw/main/sa_map_tiles_512.pak',
+     size = 25187344, sha256 = '4dddeb0f22128d0534b15d8b0b639ca45fd6a24a6506ca64c9c2a8f5904268c5'},
+    {key = 'mapHDTiles512', toggle = 'TilesHD512', label = 'Satellite, 512 px', hd = true,
+     url = 'https://gitlab.com/akacross/assets/-/raw/main/sa_map_hd_tiles_512.pak',
+     size = 25187344, sha256 = '0aa3069ff039e14b48cd88d322967bdf8f3290904bb27da0e53ff46b47aaf1ca'},
+    {key = 'mapHDTiles1024', toggle = 'TilesHD1024', label = 'Satellite, 1024 px', hd = true,
+     url = 'https://akacross.com/download?file=sa_map_hd_tiles_1024.pak',
+     size = 100684816, sha256 = '5477b68613c645f439be7b38df0833a957e260238ffad0b237d1dd65fda4dc32'},
 }
 
 local OWN_FILES = {
@@ -667,6 +675,11 @@ FastMap = {
     -- of 30 (menu.FastMap.idle). Off by default: it costs frame time on a
     -- fast screen, for smoothness only a fast screen shows.
     MatchRefresh = new.bool(false),
+    -- Use each detail pack once it is downloaded (Interface > Detail tiles).
+    -- On by default: switching one off keeps the file and draws the overview.
+    TilesMap512 = new.bool(true),
+    TilesHD512 = new.bool(true),
+    TilesHD1024 = new.bool(true),
 
     -- separate border-frame colors for the two map windows (editable in the
     -- Fast Map settings tab); default to the theme accent.
@@ -1020,6 +1033,12 @@ local seedMiniMapIconSizes = false
 -- The in-game changelog (META-4), newest first: /fastmap version and the
 -- "updated to" notice read it. Player-facing lines only.
 local CHANGELOG = {
+    ["0.2.4"] = {
+        "The detail tiles are optional upgrades: Interface tab > Detail tiles downloads each pack only when you press Download, with its progress, and checks it before using it. Nothing is downloaded on its own any more; the base maps still are.",
+        "Each detail pack has its own switch, and a downloaded pack can be removed again. A pack you already have keeps working.",
+        "The satellite 1024 px tiles (96 MB) can be downloaded for the first time.",
+        "/fastmap version shows this list.",
+    },
     ["0.2.3"] = {
         "A republished map image replaces your old copy instead of being skipped because a file is already there.",
         "A missing or damaged file is repaired from this version's own copy, never a newer one.",
@@ -1154,48 +1173,179 @@ local function downloadAssets(missing)
 end
 
 --[[
-    A detail pack fastmap.tiles wants and does not have: the first time the
-    map is zoomed in far enough to use it, once a session, and only for the
-    style on screen - so the satellite's 126 MB is never fetched for someone
-    who does not use it.
+    THE DETAIL PACKS, ON REQUEST (TILE_PACKS above).
 
-    The download goes to <pack>.part and is renamed into place once it has
-    validated. The tiles module looks for a missing pack every few seconds,
-    and a pack under the real name that is still arriving would read as
-    truncated.
+    A pack's state is what the disk says, read at most every two seconds:
+      missing    not downloaded
+      installed  present, the published size, and its recorded checksum (the
+                 <pack>.sha256 written after a download) is TILE_PACKS' - or
+                 there is no record and the size matches: a pack fetched on
+                 first use by 0.2.3 or earlier, from the same bytes
+      update     present but not those bytes: a newer pack is published
+    and while a download is under way:
+      downloading  bytes so far of the total, from downloadUrlToFile's progress
+      checking     the size, the pack's own structure (tiles.check) and the
+                   SHA-256, hashed 64 KB at a time with a frame between slices
+                   so 100 MB never stalls the game
+      failed       why, until the player tries again
+
+    The download goes to <pack>.part and replaces the pack only once all three
+    checks pass, so a dropped connection never leaves a short pack under the
+    real name. The old pack's tiles are released first (tiles.reset).
 ]]
-local function fetchTilePack(key)
-    local path = Files[key]
-    local name = path:match("([^\\/]+)$")
-    if not (okDeps and deps and deps.newInstaller) then
-        log.warn("%s is missing and akacross.deps is unavailable; put it in %s", name, Paths.assets)
-        return
+local packStatus = {}   -- key -> {state, done, total, why} while downloading / checking / failed
+local packDisk = {}     -- key -> {state, at}: the disk's answer, cached
+local PACK_DISK_TTL = 2
+
+local function packByKey(key)
+    for _, pack in ipairs(TILE_PACKS) do if pack.key == key then return pack end end
+end
+
+local function fileSize(path)
+    local f = io.open(path, 'rb')
+    if not f then return nil end
+    local size = f:seek('end')
+    f:close()
+    return size
+end
+
+local function readRecord(path)
+    local f = io.open(path .. '.sha256', 'rb')
+    if not f then return nil end
+    local hex = (f:read('*a') or ''):match('%x+')
+    f:close()
+    return hex and hex:lower() or nil
+end
+
+--- missing | installed | update, cached for PACK_DISK_TTL seconds.
+local function packDiskState(pack)
+    local cached = packDisk[pack.key]
+    local now = os.clock()
+    if cached and now - cached.at < PACK_DISK_TTL then return cached.state end
+    local path = Files[pack.key]
+    local size = fileSize(path)
+    local state
+    if not size then
+        state = 'missing'
+    elseif size ~= pack.size then
+        state = 'update'
+    else
+        local record = readRecord(path)
+        state = (record == nil or record == pack.sha256) and 'installed' or 'update'
     end
-    local part = path .. ".part"
-    log.info("fetching the map detail pack %s", name)
-    newAssetInstaller():download({{url = ASSETS_URL .. name, path = part}}, function(ok, invalid)
-        for _, f in ipairs(invalid or {}) do
-            log.error("asset failed: %s (%s)", f.url, tostring(f.reason))
+    packDisk[pack.key] = {state = state, at = now}
+    return state
+end
+
+--- The state the settings row shows: a download's, else the disk's.
+local function packState(pack)
+    local st = packStatus[pack.key]
+    if st then return st.state, st end
+    return packDiskState(pack)
+end
+
+local function packUsable(key)
+    local pack = packByKey(key)
+    if not pack or not FastMap[pack.toggle][0] then return nil end
+    local path = Files[key]
+    return doesFileExist(path) and path or nil
+end
+
+local function packFailed(pack, st, why, part)
+    if part then os.remove(part) end
+    st.state, st.why = 'failed', why
+    log.error('detail pack %s: %s', pack.label, why)
+end
+
+--- Size, structure and SHA-256 of a finished download, then into place.
+--- Runs in its own thread: it yields between hash slices.
+local function checkAndInstallPack(pack, part, st)
+    wait(250)   -- let the downloader flush and close the file
+    local path = Files[pack.key]
+    local size = fileSize(part)
+    if size ~= pack.size then
+        return packFailed(pack, st, ('arrived with %s bytes, expected %d'):format(tostring(size), pack.size), part)
+    end
+    local whole, why = tilesM.check(part)
+    if not whole then return packFailed(pack, st, 'damaged (' .. tostring(why) .. ')', part) end
+    local okHash, hashM = pcall(require, 'akacross.hash')
+    if okHash and type(hashM) == 'table' and hashM.new then
+        st.state, st.done, st.total = 'checking', 0, size
+        local f = io.open(part, 'rb')
+        if not f then return packFailed(pack, st, 'could not read the download', part) end
+        local h, slice = hashM.new(), os.clock()
+        while true do
+            local chunk = f:read(65536)
+            if not chunk or #chunk == 0 then break end
+            h:update(chunk)
+            st.done = st.done + #chunk
+            if os.clock() - slice > 0.004 then wait(0); slice = os.clock() end
         end
-        if not ok then return end
-        -- A dropped connection can still report the download finished. A
-        -- short pack under the real name would read as damaged every session,
-        -- and a missing one is fetched again next time, so only a whole one
-        -- is installed.
-        local whole, why = tilesM.check(part)
-        if not whole then
-            os.remove(part)
-            log.error("%s arrived incomplete (%s); it will be fetched again next session", name, tostring(why))
-            return
+        f:close()
+        local hex = h:final()
+        if hex ~= pack.sha256 then
+            return packFailed(pack, st, 'its checksum is not the published pack\'s', part)
         end
-        local installed, err = deps.installFile(part, path)
-        if installed then
-            log.info("map detail pack %s ready", name)
-        else
-            log.error("could not install %s: %s", name, tostring(err))
+    end
+    -- release the old pack's tiles (an update) before its file is replaced
+    tilesM.reset(pack.key)
+    wait(300)
+    os.remove(path)
+    local moved, err = os.rename(part, path)
+    if not moved then return packFailed(pack, st, 'could not install it: ' .. tostring(err), part) end
+    local rec = io.open(path .. '.sha256', 'wb')
+    if rec then rec:write(pack.sha256, '\n'); rec:close() end
+    packStatus[pack.key], packDisk[pack.key] = nil, nil
+    tilesM.reset(pack.key)   -- picked up now, not after the next recheck
+    log.info('detail pack %s installed (%.1f MB)', pack.label, pack.size / 1048576)
+    formattedAddChatMessage(('Detail tiles: %s is installed.'):format(pack.label))
+end
+
+--- Start downloading a pack: the player asked (Interface > Detail tiles).
+local function downloadPack(pack)
+    local st = packStatus[pack.key]
+    if st and (st.state == 'downloading' or st.state == 'checking') then return end
+    st = {state = 'downloading', done = 0, total = pack.size}
+    packStatus[pack.key] = st
+    local part = Files[pack.key] .. '.part'
+    os.remove(part)
+    local gotData, started = false, false
+    log.info('downloading the detail pack %s from %s', pack.label, pack.url)
+    downloadUrlToFile(pack.url, part, function(id, status, p1, p2)
+        if status == 5 then                 -- STATUS_DOWNLOADINGDATA: bytes so far, of the total
+            st.done = tonumber(p1) or st.done
+            if tonumber(p2) and p2 > 0 then st.total = p2 end
+        elseif status == 6 then             -- STATUS_ENDDOWNLOADDATA: all of it arrived
+            gotData = true
+            if not started then
+                started = true
+                lua_thread.create(checkAndInstallPack, pack, part, st)
+            end
+        elseif status == 58 and not gotData then   -- STATUSEX_ENDDOWNLOAD without the data
+            packFailed(pack, st, 'the download did not finish', part)
         end
     end)
 end
+
+--- Delete a downloaded pack (the player asked); it can be downloaded again.
+local function removePack(pack)
+    tilesM.reset(pack.key)
+    lua_thread.create(function()
+        wait(500)   -- the reset has run, and no tile read holds the file
+        local path = Files[pack.key]
+        local ok, err = os.remove(path)
+        os.remove(path .. '.sha256')
+        packStatus[pack.key], packDisk[pack.key] = nil, nil
+        if ok then
+            log.info('detail pack %s removed', pack.label)
+        else
+            log.error('could not remove %s: %s', pack.label, tostring(err))
+        end
+    end)
+end
+
+-- What a download interrupted by a quit left behind: never resumed, so gone.
+for _, pack in ipairs(TILE_PACKS) do os.remove(Files[pack.key] .. '.part') end
 
 tilesM.setup{
     imgui = imgui,
@@ -1204,12 +1354,64 @@ tilesM.setup{
         map = {"mapTiles512"},
         mapHD = {"mapHDTiles512", "mapHDTiles1024"},
     },
-    resolve = function(key)
-        local path = Files[key]
-        return path and doesFileExist(path) and path or nil
-    end,
-    fetch = fetchTilePack,
+    -- a pack is used when it is downloaded and its switch is on; a missing
+    -- one draws the overview and is never fetched from here
+    resolve = packUsable,
 }
+
+--[[
+    Interface > Detail tiles: one row per pack - its switch, then what it can
+    do now (download, the progress, update, remove). Nothing here is fetched
+    until the player presses Download.
+]]
+local tileProgressSize = imgui.ImVec2(0, 0)
+local function renderDetailTiles()
+    local style = require('akacross.style')
+    style.section("Detail tiles")
+    imgui.TextDisabled("Sharper maps close up. Optional downloads: nothing is fetched until you start it.")
+    local col = scaleM.f(250)
+    for _, pack in ipairs(TILE_PACKS) do
+        local toggle = FastMap[pack.toggle]
+        if imgui.Checkbox(("%s %s##fmTiles%s"):format(pack.label, toggle[0] and "On" or "Off", pack.key), toggle) then
+            tilesM.reset(pack.key)
+        end
+        imgui_funcs.CustomTooltip(("Use the %s detail tiles once they are downloaded%s.\nOff keeps the file and draws the plain map."):format(
+            pack.label, pack.hd and ", with the HD map texture on" or ", with the drawn map"))
+        imgui.SameLine(col)
+        local state, st = packState(pack)
+        local mb = ("%.0f MB"):format(pack.size / 1048576)
+        if state == 'missing' then
+            if imgui.Button(("Download (%s)##fmTilesDl%s"):format(mb, pack.key)) then downloadPack(pack) end
+            imgui_funcs.CustomTooltip(("Download %s of detail tiles from\n%s"):format(mb, pack.url:match("^https?://([^/]+)") or pack.url))
+        elseif state == 'downloading' or state == 'checking' then
+            local total = (st.total and st.total > 0) and st.total or pack.size
+            local frac = math.max(0, math.min(1, (st.done or 0) / total))
+            tileProgressSize.x, tileProgressSize.y = scaleM.f(220), 0
+            local label = state == 'downloading'
+                and ("%.1f / %.1f MB"):format((st.done or 0) / 1048576, total / 1048576)
+                or ("Checking %d%%"):format(math.floor(frac * 100))
+            imgui.ProgressBar(frac, tileProgressSize, label)
+        elseif state == 'update' then
+            if imgui.Button(("Update (%s)##fmTilesUp%s"):format(mb, pack.key)) then downloadPack(pack) end
+            imgui_funcs.CustomTooltip("A newer pack is published. The one you have is used until the new one is downloaded and checked.")
+            imgui.SameLine()
+            if imgui.SmallButton(("Remove##fmTilesRm%s"):format(pack.key)) then removePack(pack) end
+        elseif state == 'failed' then
+            imgui.TextColored(imgui.ImVec4(1.0, 0.45, 0.35, 1.0), "Failed")
+            imgui_funcs.CustomTooltip(tostring(st.why))
+            imgui.SameLine()
+            if imgui.SmallButton(("Try again##fmTilesRetry%s"):format(pack.key)) then
+                packStatus[pack.key] = nil
+                downloadPack(pack)
+            end
+        else -- installed
+            imgui.TextDisabled(("Installed, %s"):format(mb))
+            imgui.SameLine()
+            if imgui.SmallButton(("Remove##fmTilesRm%s"):format(pack.key)) then removePack(pack) end
+            imgui_funcs.CustomTooltip("Delete the downloaded file. You can download it again any time.")
+        end
+    end
+end
 
 -- ---------------------------------------------------------------------------
 -- Ownership
@@ -1685,7 +1887,8 @@ windows:add('Fast Map Settings', {
                             -- this the toggle does nothing until a relaunch.
                             if FastMap.UseHD[0] then texturesM.want("mapHD") end
                         end
-                        imgui_funcs.CustomTooltip("The satellite map instead of the drawn one, on both maps.\nZoomed in, both stream sharper tiles for what is on screen;\nthe satellite's are a larger download the first time.")
+                        imgui_funcs.CustomTooltip("The satellite map instead of the drawn one, on both maps.\nZoomed in, both can draw sharper detail tiles: see Detail tiles below.")
+                        renderDetailTiles()
                     end)
                         updateUiM.section(release)
                 end

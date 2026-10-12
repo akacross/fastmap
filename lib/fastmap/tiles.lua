@@ -40,11 +40,18 @@
     PACK FORMAT: see build_map_assets.py. Everything a pack claims is checked
     against the file before it is used. One that fails draws the overview and
     is looked at again every RECHECK seconds, as a missing one is.
+
+    OPTIONAL PACKS (0.2.0). The packs are upgrades the player downloads from
+    fastmap's settings, never fetched on their own: a missing one simply draws
+    the overview. reset(key) drops a pack's tiles from the next pump() and has
+    it looked at again, for a toggle switched, a pack just installed and one
+    about to be removed. setup{fetch =} is still honoured for a caller that
+    wants the old fetch-on-first-use.
 ]]
 
 local textures = require('akacross.textures')
 
-local M = { _VERSION = '0.1.0' }
+local M = { _VERSION = '0.2.0' }  -- 0.2.0: reset(key) - a pack dropped and looked at again (opt-in packs)
 
 local GRID = 12
 -- Overview texels per cell: 4096 / 12. build_map_assets.py writes the
@@ -77,6 +84,7 @@ local resident, inflight, wants = {}, {}, {}
 local inflightCount = 0
 local queueScratch = {}
 local fetchQueue = {}         -- pack keys to hand to fetch() from the next pump
+local resetQueue = {}         -- pack keys to drop from the next pump (reset)
 
 -- pack -------------------------------------------------------------------------
 local function u16(s, i)
@@ -183,7 +191,9 @@ end
                   per style, pack keys smallest tiles first
         resolve = function(key) -> path or nil
         fetch   = function(key)  optional: a pack is missing, go and get it
-                  (once a session per pack; it is picked up when it lands)
+                  (once a session per pack; it is picked up when it lands).
+                  fastmap passes none since 0.2.4: packs are downloaded only
+                  when the player asks.
         imgui   = optional, akacross.mimgui by default
         budget, idle, inflight, clock = optional overrides, for tests
     }
@@ -277,6 +287,35 @@ local function evict(rec)
     usedBytes = usedBytes - rec.size
 end
 
+--[[
+    A pack's tiles released and the pack forgotten, so the next choose() asks
+    resolve() again. From pump() only: a tile drawn this frame is still in the
+    draw list. A read in flight is cancelled with its tile (loader:release),
+    and its bytes come off the budget the way a scrolled-off one's do.
+]]
+local function dropPack(pack)
+    for _, rec in pairs(pack.recs or {}) do
+        if resident[rec] then
+            evict(rec)
+        elseif inflight[rec] then
+            inflight[rec] = nil
+            inflightCount = inflightCount - 1
+            usedBytes = usedBytes - rec.size
+            loader:release(rec.name)
+        end
+        wants[rec] = nil
+        byName[rec.name] = nil
+    end
+    pack.state, pack.recs, pack.path, pack.why, pack.fetched = nil, nil, nil, nil, nil
+end
+
+--- Drop a pack's tiles and look at it again: a toggle switched, a pack just
+--- installed (picked up at once instead of after RECHECK), or one about to be
+--- removed (released first). Takes effect at the next pump().
+function M.reset(key)
+    resetQueue[key] = true
+end
+
 -- The least recently drawn tile that the last frame did not draw.
 local function leastRecent()
     local victim
@@ -298,6 +337,15 @@ function M.pump()
         local key = table.remove(fetchQueue, k)
         local ok, err = pcall(fetch, key)
         if not ok then log.error('fetching %s: %s', key, tostring(err)) end
+    end
+
+    if next(resetQueue) then
+        for _, st in pairs(styles) do
+            for _, pack in ipairs(st.levels) do
+                if resetQueue[pack.key] then dropPack(pack) end
+            end
+        end
+        for key in pairs(resetQueue) do resetQueue[key] = nil end
     end
 
     for rec in pairs(inflight) do
