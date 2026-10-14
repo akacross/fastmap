@@ -71,7 +71,7 @@
 ]]
 
 local window = {}
-window._VERSION = '0.10.2'  -- 0.10.2: spec.idle may be a function (Hz, or false); 0.10.1: displayHz() - the monitor's refresh rate, for a refresh that follows it; 0.10.0: layout edit - movable windows move and resize only while editing, locally (this mod) or globally (every mod); 0.9.2: a window is drawn on screen however its saved position reads (an onOpen that restores one opened autofps half off-screen at 2.0); the saved position itself is left alone; 0.9.1: menus have an idle rate (spec.idle, 15 Hz; false: every frame); 0.9.0: refresh, canHold(), hold(); 0.8.0: needsFrame(), onClose no longer runs when a window without onOpen opens; 0.7.1: per-window rows for akacross.perf
+window._VERSION = '0.10.4'  -- 0.10.4: every window is hidden while open.mp's in-game server browser is up (window.foreignScreen, akacross.omp_browser), and nothing is handed to the host; 0.10.3: a dragOverWindows overlay is blocked only by another mod's window under the cursor, not by one overlapping its box anywhere; 0.10.2: spec.idle may be a function (Hz, or false); 0.10.1: displayHz() - the monitor's refresh rate, for a refresh that follows it; 0.10.0: layout edit - movable windows move and resize only while editing, locally (this mod) or globally (every mod); 0.9.2: a window is drawn on screen however its saved position reads (an onOpen that restores one opened autofps half off-screen at 2.0); the saved position itself is left alone; 0.9.1: menus have an idle rate (spec.idle, 15 Hz; false: every frame); 0.9.0: refresh, canHold(), hold(); 0.8.0: needsFrame(), onClose no longer runs when a window without onOpen opens; 0.7.1: per-window rows for akacross.perf
 window.IDLE_HZ = 15   -- an open menu's redraw rate while nobody touches it (spec.idle overrides)
 -- The default for this library's `log` option: the script's logger
 -- (akacross.log, level read from each line's words), or print without it.
@@ -633,6 +633,9 @@ local function extraLayer()
 end
 
 function Registry:_presentLayer()
+    -- Under another program's screen nothing is handed over: windows are
+    -- hidden already (visible), and toasts and addContent go with them.
+    if window.foreignScreen() then return nil, false end
     local top, any = nil, false
     for _, name in ipairs(self.drawOrder) do
         if self:visible(name) then
@@ -710,6 +713,15 @@ function Registry:occludedBy(name)
     if not client then return nil end
     local ok, result = pcall(client.occluder, client, self.layerPrefix .. ':' .. name)
     return ok and result or nil
+end
+
+--- Is another mod's window on top at screen point (x, y)? Always false
+--- without attachLayers, or with a host too old to answer.
+function Registry:coveredAt(x, y)
+    local client = self.layerClient
+    if not client or type(client.coveredAt) ~= 'function' then return false end
+    local ok, result = pcall(client.coveredAt, client, x, y)
+    return ok and result == true
 end
 
 function Registry:get(name) return self.entries[name] end
@@ -854,9 +866,29 @@ function Registry:hold()
 end
 
 -- visible(name) -> bool. The single predicate behind both render and cursor.
+--[[
+    Another program's screen over the game: open.mp's server browser
+    (akacross.omp_browser). omp-client draws it before MoonLoader, so anything
+    of ours would land on top of it, and it takes the input while it is up.
+    Every window counts as hidden then, so none draws, takes a click, holds
+    the cursor or locks the player; their `open` is untouched and they come
+    back when it closes. Resolved on first use; false = not installed.
+]]
+local ompBrowser
+function window.foreignScreen()
+    if ompBrowser == nil then
+        local ok, mod = pcall(require, 'akacross.omp_browser')
+        ompBrowser = ok and type(mod) == 'table' and type(mod.open) == 'function' and mod or false
+    end
+    if not ompBrowser then return false end
+    local ok, open = pcall(ompBrowser.open)
+    return ok and open == true
+end
+
 function Registry:visible(name)
     local e = self.entries[name]
     if not e or not e.open[0] then return false end
+    if window.foreignScreen() then return false end
     local ok, result = pcall(e.conditions)
     if not ok then
         self.log(('akacross.window: %s conditions error: %s'):format(name, tostring(result)))
@@ -1097,8 +1129,17 @@ function Registry:_overlayGrabbable(name, e)
             end
         end
     end
-    -- Another mod's window on top of it, when the host is there to say so.
-    return self:occludedBy(name) == nil
+    --[[
+        Another mod's window on top at the cursor, when the host is there to
+        say so. The point, not the box: occludedBy() answers "does anything
+        higher overlap this window anywhere", and the minimap sits on the
+        bottom layer, so one HUD element over a corner of it (hitinformer's
+        damage boxes, 2026-10-13) made the whole map ungrabbable - in /layout
+        and in fastmap's own edit alike - with nothing on top where the user
+        clicked. coveredAt is the host's answer for the point itself, the same
+        one mimgui's mouse filter asks before letting the click in.
+    ]]
+    return not self:coveredAt(mp.x, mp.y)
 end
 
 -- Called inside Begin/End after widgets have claimed their clicks. Rectangle

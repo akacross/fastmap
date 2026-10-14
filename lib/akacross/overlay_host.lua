@@ -6,7 +6,7 @@ script_properties('work-in-pause')
 
 -- /perf (akacross.perf): first, so it sees this script's waits and handlers. Inert until /perf.
 do local ok, perf = pcall(require, 'akacross.perf'); if ok then perf.setup{env = getfenv(1)} end end
-local _VERSION = '0.6.0'  -- 0.6.0: /layout - every mod's on-screen elements move and resize at once (akacross.window layout edit), with a banner while it lasts; 0.5.2: a frame whose lists disagree with its totals is skipped, never handed to the renderer (it would write past the vertex buffer); 0.5.1: our own frame is deferred into the composite and held while the streams are unchanged; 0.5.0: every producer's frame drawn in one RenderDrawData (1.72); 0.4.9: a held script's windows stay declared (clicks, cover); 0.4.8: stored frames forgotten on device lost/reset; 0.4.7: a frame is painted while presented or held this frame or the last; 0.4.6: EXPORTS.hold paints a producer's last frame again; 0.4.5: /perf rows say why collect rebuilt; 0.4.4: /perf rows per frame step; 0.4.3: EXPORTS.keep; 0.4.2: profiled by /perf
+local _VERSION = '0.6.1'  -- 0.6.1: no HUD text while open.mp's in-game server browser is up (akacross.omp_browser); 0.6.0: /layout - every mod's on-screen elements move and resize at once (akacross.window layout edit), with a banner while it lasts; 0.5.2: a frame whose lists disagree with its totals is skipped, never handed to the renderer (it would write past the vertex buffer); 0.5.1: our own frame is deferred into the composite and held while the streams are unchanged; 0.5.0: every producer's frame drawn in one RenderDrawData (1.72); 0.4.9: a held script's windows stay declared (clicks, cover); 0.4.8: stored frames forgotten on device lost/reset; 0.4.7: a frame is painted while presented or held this frame or the last; 0.4.6: EXPORTS.hold paints a producer's last frame again; 0.4.5: /perf rows say why collect rebuilt; 0.4.4: /perf rows per frame step; 0.4.3: EXPORTS.keep; 0.4.2: profiled by /perf
 local imgui = require('akacross.mimgui')
 local bit = require('bit')
 local ffi = require('ffi')
@@ -434,11 +434,23 @@ local function prepareNow(commands) return painter:prepare(commands) end
 local function paintNow() painter:paint(prepared) end
 
 local EMPTY = {}
+-- open.mp's in-game server browser (akacross.omp_browser): it takes the
+-- screen like the pause menu, and is drawn before us. false = not installed.
+local ompBrowser
+local function ompBrowserOpen()
+    if ompBrowser == nil then
+        local ok, mod = pcall(require, 'akacross.omp_browser')
+        ompBrowser = ok and type(mod) == 'table' and type(mod.open) == 'function' and mod or false
+    end
+    if not ompBrowser then return false end
+    local ok, open = pcall(ompBrowser.open)
+    return ok and open == true
+end
 local function frameCommands()
     local commands = timed('ui:overlay/collect', collectNow)
     -- Suppress buffered HUD data immediately on pause rather than waiting a
     -- frame for producers to publish their hidden state.
-    if isPauseMenuActive() or (isSampAvailable() and
+    if isPauseMenuActive() or ompBrowserOpen() or (isSampAvailable() and
         (sampIsScoreboardOpen() or sampGetChatDisplayMode() == 0 or isKeyDown(0x79))) then
         commands = EMPTY
     end

@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: GPL-3.0-or-later
 script_name("fastmap")
 script_description("Full-screen world map, minimap and a path-node GPS router.")
-script_version("0.2.4")
+script_version("0.2.6")
 script_authors("akacross")
 script_url("https://gitlab.com/akacross/fastmap")
 
@@ -166,7 +166,7 @@ local OWN_FILES = {
     'akacross/cursor.lua', 'akacross/deps.lua', 'akacross/gangzones.lua', 'akacross/hash.lua', 'akacross/functions.lua',
     'akacross/notifications.lua', 'akacross/log.lua',
     'akacross/font_atlas.lua', 'akacross/fonts.lua', 'akacross/hotkeys.lua', 'akacross/imgui_funcs.lua', 'akacross/interface.lua', 'akacross/keybinds.lua',
-    'akacross/player.lua', 'akacross/scale.lua', 'akacross/style.lua', 'akacross/textures.lua', 'akacross/ui.lua', 'akacross/window.lua',
+    'akacross/player.lua', 'akacross/scale.lua', 'akacross/style.lua', 'akacross/textures.lua', 'akacross/ui.lua', 'akacross/window.lua', 'akacross/omp_browser.lua',
     'akacross/overlay_client.lua', 'akacross/overlay_host.lua',
     'akacross/overlay_queue.lua', 'akacross/overlay_painter.lua',
     'akacross/overlay_windows.lua',
@@ -1033,6 +1033,15 @@ local seedMiniMapIconSizes = false
 -- The in-game changelog (META-4), newest first: /fastmap version and the
 -- "updated to" notice read it. Player-facing lines only.
 local CHANGELOG = {
+    ["0.2.6"] = {
+        "Hidden while open.mp's in-game server browser (F9) is open, so nothing draws over it; it comes back when the browser closes.",
+        "The mini map can be dragged again in /layout and in fastmap's own layout edit: another mod's element over any part of it (such as hitinformer's damage boxes) used to lock it in place. Now only an element under the cursor takes the click.",
+        "Includes 0.2.5, which was never published on its own.",
+    },
+    ["0.2.5"] = {
+        "Switching a detail pack on or off, installing one or removing one no longer frees its tiles while the screen may still be showing them (a possible graphics crash).",
+        "/fastmap version shows this list.",
+    },
     ["0.2.4"] = {
         "The detail tiles are optional upgrades: Interface tab > Detail tiles downloads each pack only when you press Download, with its progress, and checks it before using it. Nothing is downloaded on its own any more; the base maps still are.",
         "Each detail pack has its own switch, and a downloaded pack can be removed again. A pack you already have keeps working.",

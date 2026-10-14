@@ -1,5 +1,5 @@
 local extra_funcs = {}
-extra_funcs._VERSION = '0.2.2'  -- 0.2.0: setBuffer, the one safe string-into-char-buffer write
+extra_funcs._VERSION = '0.2.3'  -- 0.2.3: checkChatDialogScoreboardConsolePause's scoreboard guard covers open.mp's in-game server browser; 0.2.0: setBuffer, the one safe string-into-char-buffer write
 -- Lines go to the script's logger (akacross.log: moonloader.log for warnings
 -- and errors, logs\akacross.log for info and above); plain print without it.
 local L do
@@ -144,10 +144,25 @@ function setBuffer(buf, text)
     return buf
 end
 
+-- open.mp's in-game server browser (akacross.omp_browser), resolved on first
+-- use; false = not installed.
+local ompBrowser
+local function ompBrowserOpen()
+    if ompBrowser == nil then
+        local ok, mod = pcall(require, 'akacross.omp_browser')
+        ompBrowser = ok and type(mod) == 'table' and type(mod.open) == 'function' and mod or false
+    end
+    if not ompBrowser then return false end
+    local ok, open = pcall(ompBrowser.open)
+    return ok and open == true
+end
+
+-- `scoreboard` also guards against open.mp's in-game server browser: the same
+-- kind of full-screen list over the game, taking the cursor and the keys.
 function checkChatDialogScoreboardConsolePause(chat, dialog, scoreboard, console, pause)
-	return (not chat or not sampIsChatInputActive()) and 
-	       (not dialog or not sampIsDialogActive()) and 
-	       (not scoreboard or not sampIsScoreboardOpen()) and 
+	return (not chat or not sampIsChatInputActive()) and
+	       (not dialog or not sampIsDialogActive()) and
+	       (not scoreboard or not (sampIsScoreboardOpen() or ompBrowserOpen())) and
 	       (not console or not isSampfuncsConsoleActive()) and 
 	       (not pause or not isPauseMenuActive())
 end

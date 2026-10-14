@@ -47,11 +47,22 @@
     it looked at again, for a toggle switched, a pack just installed and one
     about to be removed. setup{fetch =} is still honoured for a caller that
     wants the old fetch-on-first-use.
+
+    A RESET PACK'S TEXTURES OUTLIVE IT (0.2.1). Unlike an evicted tile - never
+    one the last render drew - a reset pack's tiles may be in the last frame,
+    and the overlay host paints a held frame again without the script
+    re-rendering it (mimgui HOLD). Freeing them at once left that frame
+    pointing at released textures: a use-after-free inside DXVK. So they are
+    taken off every table at once (nothing draws them again) and parked in
+    the graveyard, freed at the first pump after a render that followed the
+    drop - that render's frame, without them, is the one on screen by then -
+    or after GRAVE_TIMEOUT without one (a held frame never lasts that long;
+    a map that is not shown has no frame at all).
 ]]
 
 local textures = require('akacross.textures')
 
-local M = { _VERSION = '0.2.0' }  -- 0.2.0: reset(key) - a pack dropped and looked at again (opt-in packs)
+local M = { _VERSION = '0.2.1' }  -- 0.2.1: a reset pack's textures are freed only once no frame can draw them; 0.2.0: reset(key) - a pack dropped and looked at again (opt-in packs)
 
 local GRID = 12
 -- Overview texels per cell: 4096 / 12. build_map_assets.py writes the
@@ -65,6 +76,7 @@ local RECHECK = 5             -- seconds between looks at a pack that was missin
 local BUDGET = 48 * 1024 * 1024
 local IDLE = 15               -- seconds
 local INFLIGHT = 4
+local GRAVE_TIMEOUT = 1.0     -- seconds a reset pack's textures wait if no render comes
 local clock = os.clock
 
 local logM = require('akacross.log')
@@ -85,6 +97,9 @@ local inflightCount = 0
 local queueScratch = {}
 local fetchQueue = {}         -- pack keys to hand to fetch() from the next pump
 local resetQueue = {}         -- pack keys to drop from the next pump (reset)
+local graveyard = {}          -- {tex, serial, at}: a reset pack's textures, freed once no frame can draw them
+local renderedSerial = -1     -- serial of the last render (choose() is called from it)
+local imguiRef                -- for ReleaseTexture on the graveyard
 
 -- pack -------------------------------------------------------------------------
 local function u16(s, i)
@@ -209,6 +224,7 @@ function M.setup(opts)
         for i, key in ipairs(keys) do levels[i] = {key = key} end
         styles[style] = {levels = levels}
     end
+    imguiRef = opts.imgui or require('akacross.mimgui')
     loader = textures.new{
         imgui = opts.imgui,
         textures = loaded,
@@ -235,6 +251,7 @@ end
 --- The level to draw a style at, for cells `cellPx` screen px wide. 0 is the
 --- overview. Cheap: the render calls it once per map per frame.
 function M.choose(style, cellPx)
+    renderedSerial = serial   -- a render is under way: the graveyard counts on it
     local st = styles[style]
     if not st or cellPx <= M.OVERVIEW_CELL * MAG_MAX then return 0 end
     local best = 0
@@ -295,18 +312,48 @@ end
 ]]
 local function dropPack(pack)
     for _, rec in pairs(pack.recs or {}) do
+        -- A texture created for an in-flight tile is drawn by get() before the
+        -- next pump calls it resident, so both kinds may be in the last frame.
+        local tex = loaded[rec.name]
+        if tex ~= nil then
+            loaded[rec.name] = nil          -- nothing hands it out again
+            graveyard[#graveyard + 1] = {tex = tex, serial = serial, at = now}
+        end
+        loader:cancel(rec.name)             -- any read still queued or running
+        loader.failed[rec.name] = nil
         if resident[rec] then
-            evict(rec)
+            resident[rec] = nil
+            usedBytes = usedBytes - rec.size
         elseif inflight[rec] then
             inflight[rec] = nil
             inflightCount = inflightCount - 1
             usedBytes = usedBytes - rec.size
-            loader:release(rec.name)
         end
         wants[rec] = nil
         byName[rec.name] = nil
     end
     pack.state, pack.recs, pack.path, pack.why, pack.fetched = nil, nil, nil, nil, nil
+end
+
+local function releaseTexture(tex)
+    if type(imguiRef.ReleaseTexture) ~= 'function' then return end
+    -- the game is closing: mimgui releases nothing then (its Abandon)
+    if type(imguiRef.IsInitialized) == 'function' and not imguiRef.IsInitialized() then return end
+    local ok, err = pcall(imguiRef.ReleaseTexture, tex)
+    if not ok then log.warn('releasing a reset tile failed: %s', tostring(err)) end
+end
+
+--- The graveyard's textures whose last frame is gone: a render has happened
+--- since the drop (its frame, without them, was presented before this pump),
+--- or GRAVE_TIMEOUT passed without one.
+local function buryGraveyard()
+    for i = #graveyard, 1, -1 do
+        local g = graveyard[i]
+        if renderedSerial > g.serial or now - g.at > GRAVE_TIMEOUT then
+            releaseTexture(g.tex)
+            table.remove(graveyard, i)
+        end
+    end
 end
 
 --- Drop a pack's tiles and look at it again: a toggle switched, a pack just
@@ -338,6 +385,8 @@ function M.pump()
         local ok, err = pcall(fetch, key)
         if not ok then log.error('fetching %s: %s', key, tostring(err)) end
     end
+
+    if graveyard[1] then buryGraveyard() end
 
     if next(resetQueue) then
         for _, st in pairs(styles) do
@@ -405,7 +454,7 @@ end
 function M.stats()
     local n = 0
     for _ in pairs(resident) do n = n + 1 end
-    return {resident = n, inflight = inflightCount, bytes = usedBytes, budget = BUDGET}
+    return {resident = n, inflight = inflightCount, bytes = usedBytes, budget = BUDGET, graveyard = #graveyard}
 end
 
 return M
