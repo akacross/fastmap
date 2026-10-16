@@ -75,7 +75,7 @@
     pointer is where it belongs; second-guessing that just fought with them.
 ]]
 
-local M = { _VERSION = '0.2.9' }  -- 0.2.9: lastInput() - when the last mouse or keyboard message arrived; 0.2.8: ownWanted() - our pointer or a lock, apart from a foreign one; 0.2.7: wanted() also while a window has input under someone else's pointer (chat, dialog); 0.2.6: wanted() is the pointer or a lock, not any request; 0.2.5: wanted()
+local M = { _VERSION = '0.2.10' }  -- 0.2.10: guards read every update only while a pointer or lock is wanted, at most every 0.1 s for overlays alone; each condition asked once per update; 0.2.9: lastInput() - when the last mouse or keyboard message arrived; 0.2.8: ownWanted() - our pointer or a lock, apart from a foreign one; 0.2.7: wanted() also while a window has input under someone else's pointer (chat, dialog); 0.2.6: wanted() is the pointer or a lock, not any request; 0.2.5: wanted()
 -- The default for this library's `log` option: the script's logger
 -- (akacross.log, level read from each line's words), or print without it.
 local DEFAULT_LOG do
@@ -211,11 +211,15 @@ end
 
 local sampCheck = type(isSampLoaded) == 'function' and type(isSampAvailable) == 'function'
 
--- Evaluated once per frame into this table (reused; no per-frame allocation).
+-- Evaluated into these tables (reused; no per-frame allocation): every guard's
+-- state, and the names of the ones that fired, so a frame where none did skips
+-- the per-consumer scope walk.
 local guardState = {}
+local firedList, nFired = {}, 0
 
 local function evaluateGuards()
     local sampReady = sampCheck and isSampLoaded() and isSampAvailable()
+    nFired = 0
     for name, def in pairs(guardDefs) do
         local fired = false
         if def.available and M.guards[name] and (not def.samp or sampReady) then
@@ -231,9 +235,35 @@ local function evaluateGuards()
             end
         end
         guardState[name] = fired
+        if fired then
+            nFired = nFired + 1
+            firedList[nFired] = name
+        end
     end
     return guardState
 end
+
+--[[
+    HOW OFTEN THE GUARDS ARE READ (0.2.10). They are game state read through
+    SA-MP and opcode calls, and every mod reads them for itself: /perf
+    (2026-10-13) put this thread at ~16 us a frame in each mod with an overlay
+    up (fastmap, driving, radio, hitinformer) against ~6 us in a mod with
+    nothing on screen - the difference is the nine reads, done every frame
+    because a visible overlay counts as a request.
+
+    While a consumer of ours wants the pointer or the lock they are read every
+    update: our pointer has to give way to chat or a dialog on the frame it
+    opens, and come back on the frame it closes. While only overlays are up
+    (input, no pointer, no lock) they are read at most GUARD_IDLE_INTERVAL
+    apart. All they decide then is whether an overlay is clickable under
+    somebody else's pointer and whether pause or alt-tab took its input, and a
+    tenth of a second after chat opens nobody has clicked yet. The first
+    update with a request after one without reads them fresh, and so does the
+    first after setup().
+]]
+M.GUARD_IDLE_INTERVAL = 0.1
+M.clock = os.clock          -- tests drive their own
+local guardsReadAt = nil    -- M.clock() at the last read; nil = read on the next update
 
 --=========================================================================
 -- 2. Consumers
@@ -496,38 +526,56 @@ function M.wanted() return M._wanted == true end
 --- UI, kept every overlay rendering every frame under 0.2.7).
 function M.ownWanted() return M._ownWanted == true end
 
+-- Per update, by position in `order`: whether the consumer requests, and its
+-- three capabilities. Each condition is asked once per update (it used to be
+-- asked twice for the consumers up to the first request).
+local requested, capCursor, capInput, capLock = {}, {}, {}, {}
+
 function M.update()
     if shuttingDown then return end
 
     local nCursor, nInput, nLock = 0, 0, 0
 
-    -- Skip guard evaluation entirely on the common frame where nothing is
-    -- asking for anything.
-    local anyRequest = false
-    for i = 1, #order do
+    local n = #order
+    local anyRequest, ownRequest = false, false
+    for i = 1, n do
         local consumer = consumers[order[i]]
-        if consumer and consumer:isRequested() then
+        local r = consumer ~= nil and consumer:isRequested()
+        requested[i] = r
+        if r then
             anyRequest = true
-            break
+            local c, l = capOn(consumer.cursor), capOn(consumer.lock)
+            capCursor[i], capInput[i], capLock[i] = c, capOn(consumer.input), l
+            if c or l then ownRequest = true end
         end
     end
 
+    -- Skip the guards entirely on the common frame where nothing is asking
+    -- for anything, and read them only now and then while nothing but
+    -- overlays is (see GUARD_IDLE_INTERVAL).
     local foreignPointer = false
     if anyRequest then
-        local gv = evaluateGuards()
-        for i = 1, #FOREIGN_POINTER do
-            if gv[FOREIGN_POINTER[i]] then foreignPointer = true; break end
+        local now = M.clock()
+        if ownRequest or not guardsReadAt or now < guardsReadAt
+            or now - guardsReadAt >= M.GUARD_IDLE_INTERVAL then
+            evaluateGuards()
+            guardsReadAt = now
         end
-        for i = 1, #order do
+        local gv = guardState
+        for j = 1, #FOREIGN_POINTER do
+            if gv[FOREIGN_POINTER[j]] then foreignPointer = true; break end
+        end
+        for i = 1, n do
             local consumer = consumers[order[i]]
             if consumer then
-                if consumer:isRequested() then
+                if requested[i] then
                     -- resolve blocking per capability: a CURSOR_ONLY guard must
                     -- not take input away from a window that is still usable
                     local blockCursor, blockInput, blockLock
                     local relaxed = consumer.relaxed
-                    for name, fired in pairs(gv) do
-                        if fired and not relaxed[name] then
+                    for j = 1, nFired do
+                        local name = firedList[j]
+                        if not relaxed[name] then
                             local scope = guardDefs[name].scope
                             if not blockCursor and (not scope or scope.cursor) then blockCursor = name end
                             if not blockInput  and (not scope or scope.input)  then blockInput  = name end
@@ -537,16 +585,17 @@ function M.update()
                     consumer._blockedBy    = blockCursor
                     consumer._blockedInput = blockInput
 
-                    if not blockCursor and capOn(consumer.cursor) then nCursor = nCursor + 1 end
-                    if not blockInput  and capOn(consumer.input)  then nInput  = nInput  + 1 end
-                    if not blockLock   and capOn(consumer.lock)   then nLock   = nLock   + 1 end
+                    if not blockCursor and capCursor[i] then nCursor = nCursor + 1 end
+                    if not blockInput  and capInput[i]  then nInput  = nInput  + 1 end
+                    if not blockLock   and capLock[i]   then nLock   = nLock   + 1 end
                 else
                     consumer._blockedBy, consumer._blockedInput = nil, nil
                 end
             end
         end
     else
-        for i = 1, #order do
+        guardsReadAt = nil
+        for i = 1, n do
             local consumer = consumers[order[i]]
             if consumer then consumer._blockedBy, consumer._blockedInput = nil, nil end
         end
@@ -568,9 +617,9 @@ function M.update()
     -- reason changes, so it cannot spam the log.
     if not wantCursor and anyRequest then
         local reason, who
-        for i = 1, #order do
+        for i = 1, n do
             local consumer = consumers[order[i]]
-            if consumer and consumer._blockedBy and capOn(consumer.cursor) then
+            if consumer and consumer._blockedBy and capCursor[i] then
                 reason, who = consumer._blockedBy, consumer.name
                 break
             end
@@ -756,6 +805,7 @@ function M.setup(opts)
     if opts.softwareCursor ~= nil then M.softwareCursor = opts.softwareCursor and true or false end
     if opts.debug ~= nil then M.debug = opts.debug and true or false end
     if type(opts.log) == 'function' then M.log = opts.log end
+    guardsReadAt = nil   -- a changed guard set applies on the next update
     M._ensureThread()
     return M
 end

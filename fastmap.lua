@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: GPL-3.0-or-later
 script_name("fastmap")
 script_description("Full-screen world map, minimap and a path-node GPS router.")
-script_version("0.2.6")
+script_version("0.2.7")
 script_authors("akacross")
 script_url("https://gitlab.com/akacross/fastmap")
 
@@ -1033,6 +1033,10 @@ local seedMiniMapIconSizes = false
 -- The in-game changelog (META-4), newest first: /fastmap version and the
 -- "updated to" notice read it. Player-facing lines only.
 local CHANGELOG = {
+    ["0.2.7"] = {
+        "Hides under open.mp's in-game server browser (F9) again with open.mp launcher 1.7, whose updated client it did not recognise.",
+        "Uses a little less time per frame while it is on screen: the game's chat, dialog and pause state is checked up to ten times a second instead of every frame (still every frame while a menu is open).",
+    },
     ["0.2.6"] = {
         "Hidden while open.mp's in-game server browser (F9) is open, so nothing draws over it; it comes back when the browser closes.",
         "The mini map can be dragged again in /layout and in fastmap's own layout edit: another mod's element over any part of it (such as hitinformer's damage boxes) used to lock it in place. Now only an element under the cursor takes the click.",

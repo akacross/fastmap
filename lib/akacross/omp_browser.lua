@@ -14,24 +14,28 @@
     browser on F9 with it, and forwards the player's input only while it is
     set:
 
-        81 FF 00 01 00 00     cmp  edi, WM_KEYDOWN
-        75 ??                 jne  ...
-        83 FB 78              cmp  ebx, VK_F9
+        cmp  <message>, WM_KEYDOWN
+        jne  ...
+        83 ?? 78              cmp  <key>, VK_F9
         75 ??                 jne  ...
         80 3D [flag] 00       cmp  byte [flag], 0
         0F 94 C0              sete al          ; the toggle's argument
 
-    The byte is found by those instructions in its code (omp-client 0.2.2:
-    base+0x1D1690), so a rebuild that moves it keeps working. No omp-client,
-    or no match: never open.
+    The byte is found by the last four instructions in its code, so a rebuild
+    that moves it keeps working. The registers and the WM_KEYDOWN compare
+    change between builds: omp-client 0.2.2 (launcher v1.6) compares edi and
+    ebx, flag at base+0x1D1690; launcher v1.7's client compares [ebp+0Ch] and
+    edi, flag at base+0x1DBD00 (2026-10-16: 0.1.0's pattern, written against
+    0.2.2, found nothing there, and every mod drew over the browser again).
+    No omp-client, or no match: never open.
 ]]
 
 local bit = require('bit')
 
-local M = { _VERSION = '0.1.0' }
+local M = { _VERSION = '0.1.1' }
 
-M.PATTERN = '81 FF 00 01 00 00 75 ?? 83 FB 78 75 ?? 80 3D ?? ?? ?? ?? 00 0F 94 C0'
-M.FLAG_AT = 15   -- the flag's address, 4 bytes into the pattern's `cmp byte [flag], 0`
+M.PATTERN = '83 ?? 78 75 ?? 80 3D ?? ?? ?? ?? 00 0F 94 C0'
+M.FLAG_AT = 7    -- the flag's address, in the pattern's `cmp byte [flag], 0`
 M.MODULE = 'omp-client.dll'
 
 local pattern = {}
