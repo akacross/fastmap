@@ -1,0 +1,62 @@
+{
+    "entries": [
+        {
+            "version": "0.2.8",
+            "changes": [
+                "The akacross libraries it shares with the other akacross mods now update on their own, as Shared runtime in Interface > Updates: a fix to them no longer waits for a new version of this mod.",
+                "The minimap costs less per draw: about a third less time and a fraction of the memory (gang zones and tiles that cannot be seen are skipped early)."
+            ]
+        },
+        {
+            "version": "0.2.7",
+            "changes": [
+                "Hides under open.mp's in-game server browser (F9) again with open.mp launcher 1.7, whose updated client it did not recognise.",
+                "Uses a little less time per frame while it is on screen: the game's chat, dialog and pause state is checked up to ten times a second instead of every frame (still every frame while a menu is open)."
+            ]
+        },
+        {
+            "version": "0.2.6",
+            "changes": [
+                "Hidden while open.mp's in-game server browser (F9) is open, so nothing draws over it; it comes back when the browser closes.",
+                "The mini map can be dragged again in /layout and in fastmap's own layout edit: another mod's element over any part of it (such as hitinformer's damage boxes) used to lock it in place. Now only an element under the cursor takes the click.",
+                "Includes 0.2.5, which was never published on its own."
+            ]
+        },
+        {
+            "version": "0.2.5",
+            "changes": [
+                "Switching a detail pack on or off, installing one or removing one no longer frees its tiles while the screen may still be showing them (a possible graphics crash).",
+                "/fastmap version shows this list."
+            ]
+        },
+        {
+            "version": "0.2.4",
+            "changes": [
+                "The detail tiles are optional upgrades: Interface tab > Detail tiles downloads each pack only when you press Download, with its progress, and checks it before using it. Nothing is downloaded on its own any more; the base maps still are.",
+                "Each detail pack has its own switch, and a downloaded pack can be removed again. A pack you already have keeps working.",
+                "The satellite 1024 px tiles (96 MB) can be downloaded for the first time.",
+                "/fastmap version shows this list."
+            ]
+        },
+        {
+            "version": "0.2.3",
+            "changes": [
+                "A republished map image replaces your old copy instead of being skipped because a file is already there.",
+                "A missing or damaged file is repaired from this version's own copy, never a newer one.",
+                "Notifications use the akacross font from the first frame.",
+                "Settings save themselves two seconds after you stop changing them, and when the game closes.",
+                "A Menu key you can bind to open this window (unbound by default).",
+                "Updates are offered, never installed on their own: Interface tab > Updates shows what an update would download, and /fastmap update installs it. Checking at startup is off by default.",
+                "Map detail tiles stream through one background reader instead of a new one per tile, which could run the game out of memory and crash it about half a minute after joining.",
+                "The full map redraws 30 times a second while you just leave it open, and every frame while you use it.",
+                "Menus and on-screen panels redraw only when something changes or you use them, which leaves more frames for the game; /perf shows what every akacross mod costs per frame.",
+                "A key you have just bound no longer fires on the same press that bound it.",
+                "Closing the game no longer releases graphics objects into a device that is shutting down (a crash on exit).",
+                "The mini map moves and resizes only while you edit the layout (Interface tab > Edit layout for this mod, Edit all mods for every mod at once, or /layout): drag to move, scroll over it to resize, Escape or Done to finish. Opening the settings window no longer makes it movable.",
+                "While the settings window is open or you edit the layout, the mini map shows even when it is switched off or the radar is hidden, so you can place it.",
+                "Match Refresh Rate (Full Map or Mini Map tab, off by default): the mini map, and the full map while it sits open, redraw at your monitor's refresh rate instead of 60 and 30 times a second, so on a faster screen they move as smoothly as the world, for a little frame time.",
+                "/fastmap version shows this list."
+            ]
+        }
+    ]
+}

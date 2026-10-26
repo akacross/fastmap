@@ -1,72 +1,42 @@
 --[[
     fastmap.tiles - the map's detail levels, streamed a cell at a time.
 
-    WHY. The overview (sa_map.dds, sa_map_hd.dds) is the whole 6000x6000 world
-    in one 4096 px texture: 341 px for each cell of the 12x12 grid the renderer
-    draws. The full map zooms to 1024 px a cell and the mini map past that, so
-    up close every cell was blown up 2-4x and blurred. A bigger single texture
-    cannot fix it: 8192 is as large as every card takes, it is still magnified
-    at the top zooms, and it would sit in the game's 32-bit address space whole
-    while you look at one street.
+    The overview (sa_map.dds, sa_map_hd.dds) is the 6000x6000 world in one
+    4096 px texture: 341 px per cell of the renderer's 12x12 grid, blurred
+    2-4x up close. A cell the overview would magnify is drawn from a DETAIL
+    LEVEL instead: its own small texture from a pack
+    (lib/fastmap/test/build_map_assets.py), read when it comes on screen and
+    freed a while after it goes off, with the overview underneath (while a
+    tile loads, without a pack, off the map, zoomed out).
 
-    So a cell the overview would magnify is drawn from a DETAIL LEVEL instead:
-    its own small texture, read out of a pack (lib/fastmap/test/
-    build_map_assets.py writes them) when it comes on screen and freed a while
-    after it goes off. The overview stays underneath. It draws while a tile
-    loads, when a pack is missing, off the edge of the map, and whenever the
-    map is zoomed out far enough not to need anything better.
+    choose() takes the smallest level not magnified (MAG_MAX), never one
+    shrunk past MIN_MAX: ImGui's DX9 backend draws without mipmapping, so a
+    texture shrunk past ~2x shimmers. Level 0 is the overview. A cell whose
+    tile is not in yet draws the best loaded level below it.
 
-    LEVELS. A style can have several (the satellite map has 512 and 1024 px
-    tiles). choose() takes the smallest level that is not magnified (MAG_MAX),
-    but never one shrunk by more than MIN_MAX: the game draws
-    ImGui without mipmapping (the DX9 backend never sets D3DSAMP_MIPFILTER, and
-    what the HUD leaves behind is none), so a texture shrunk past about 2x
-    shimmers as the map moves. Level 0 is the overview.
+    Budget: tiles are DXT1 (pack bytes = memory). BUDGET caps resident plus
+    in-flight; the least recently drawn tile not drawn last frame goes first,
+    and one undrawn for IDLE seconds goes anyway. At most INFLIGHT reads,
+    nearest the view's middle first; one texture created per pump.
 
-    A cell whose tile at the chosen level is not in yet draws the best level
-    below it that is, so zooming in sharpens a cell in steps instead of
-    flashing back to the blur.
+    Release only from pump() (main loop): a tile drawn this frame is in the
+    draw list until presented. Everything a pack claims is checked against
+    the file; a bad or missing pack draws the overview and is looked at again
+    every RECHECK seconds.
 
-    BUDGET. Tiles are DXT1, so a tile's bytes in the pack are what it costs in
-    memory. BUDGET caps what is resident or on its way; to make room the least
-    recently drawn tile that was not drawn last frame goes. A tile nothing has
-    drawn for IDLE seconds goes anyway, so closing the full map gives its
-    memory back. At most INFLIGHT reads run at once, nearest the middle of the
-    view first, and akacross.textures still creates one texture per pump.
-
-    RELEASE ONLY FROM pump(), which runs in the main loop. A tile drawn this
-    frame is referenced by the draw list until the frame is presented.
-
-    PACK FORMAT: see build_map_assets.py. Everything a pack claims is checked
-    against the file before it is used. One that fails draws the overview and
-    is looked at again every RECHECK seconds, as a missing one is.
-
-    OPTIONAL PACKS (0.2.0). The packs are upgrades the player downloads from
-    fastmap's settings, never fetched on their own: a missing one simply draws
-    the overview. reset(key) drops a pack's tiles from the next pump() and has
-    it looked at again, for a toggle switched, a pack just installed and one
-    about to be removed. setup{fetch =} is still honoured for a caller that
-    wants the old fetch-on-first-use.
-
-    A RESET PACK'S TEXTURES OUTLIVE IT (0.2.1). Unlike an evicted tile - never
-    one the last render drew - a reset pack's tiles may be in the last frame,
-    and the overlay host paints a held frame again without the script
-    re-rendering it (mimgui HOLD). Freeing them at once left that frame
-    pointing at released textures: a use-after-free inside DXVK. So they are
-    taken off every table at once (nothing draws them again) and parked in
-    the graveyard, freed at the first pump after a render that followed the
-    drop - that render's frame, without them, is the one on screen by then -
-    or after GRAVE_TIMEOUT without one (a held frame never lasts that long;
-    a map that is not shown has no frame at all).
+    Packs are optional downloads; reset(key) drops a pack's tiles at the next
+    pump() and re-checks it (a toggle, an install, a removal). A reset pack's
+    textures may be in a frame the overlay host is still holding (mimgui
+    HOLD), so they are parked in the graveyard and freed at the first pump
+    after a render since the drop, or after GRAVE_TIMEOUT.
 ]]
 
 local textures = require('akacross.textures')
 
-local M = { _VERSION = '0.2.1' }  -- 0.2.1: a reset pack's textures are freed only once no frame can draw them; 0.2.0: reset(key) - a pack dropped and looked at again (opt-in packs)
+local M = { _VERSION = '0.2.2' }
 
 local GRID = 12
--- Overview texels per cell: 4096 / 12. build_map_assets.py writes the
--- overview at this size, and it is the same 4096 the atlas always was.
+-- Overview texels per cell: 4096 / 12 (build_map_assets.py's overview size).
 M.OVERVIEW_CELL = 4096 / GRID
 
 local MAG_MAX = 1.0           -- a level is left behind as soon as it would be magnified
@@ -146,8 +116,8 @@ local function readPack(path)
     return {tile = tile, pad = pad, entries = entries, size = size}
 end
 
---- Whether the file at `path` is a complete, readable pack: true, or false
---- and why. For a download, before it is put where the map will read it.
+--- Whether `path` is a complete, readable pack: true, or false and why (a
+--- download, before it is put where the map reads it).
 function M.check(path)
     local info, why = readPack(path)
     return info ~= nil, why
@@ -167,8 +137,8 @@ local function openPack(pack)
                 fetchQueue[#fetchQueue + 1] = pack.key
             end
         else
-            -- Looked at again like a missing one: a copy still being written
-            -- reads as truncated. Said once per reason, not every RECHECK.
+            -- Re-checked like a missing one (a copy being written reads as
+            -- truncated); said once per reason.
             pack.state = 'bad'
             if pack.why ~= why then
                 log.warn('%s is unusable: %s; drawing the overview instead', tostring(path), why)
@@ -205,10 +175,8 @@ end
         levels  = {map = {'mapTiles512'}, mapHD = {'mapHDTiles512', 'mapHDTiles1024'}},
                   per style, pack keys smallest tiles first
         resolve = function(key) -> path or nil
-        fetch   = function(key)  optional: a pack is missing, go and get it
-                  (once a session per pack; it is picked up when it lands).
-                  fastmap passes none since 0.2.4: packs are downloaded only
-                  when the player asks.
+        fetch   = function(key)  optional: fetch a missing pack (once a session
+                  per pack; picked up when it lands). fastmap passes none.
         imgui   = optional, akacross.mimgui by default
         budget, idle, inflight, clock = optional overrides, for tests
     }
@@ -233,8 +201,8 @@ function M.setup(opts)
             if rec then return rec.pack.path, rec.offset, rec.size end
         end,
         exists = function() return true end,
-        -- one line per tile would bury the log; only trouble is worth a line
-        -- ("texture loader: ..." is the loader choosing sync reads over lanes)
+        -- Only trouble is worth a line ("texture loader: ..." is the loader
+        -- choosing sync reads over lanes).
         debug = function(message)
             if message:find('^texture loader:') then
                 log.debug(message)
@@ -248,8 +216,8 @@ function M.setup(opts)
 end
 
 -- render side --------------------------------------------------------------------
---- The level to draw a style at, for cells `cellPx` screen px wide. 0 is the
---- overview. Cheap: the render calls it once per map per frame.
+--- The level to draw a style at for cells `cellPx` screen px wide (0 = the
+--- overview). Once per map per frame.
 function M.choose(style, cellPx)
     renderedSerial = serial   -- a render is under way: the graveyard counts on it
     local st = styles[style]
@@ -304,16 +272,13 @@ local function evict(rec)
     usedBytes = usedBytes - rec.size
 end
 
---[[
-    A pack's tiles released and the pack forgotten, so the next choose() asks
-    resolve() again. From pump() only: a tile drawn this frame is still in the
-    draw list. A read in flight is cancelled with its tile (loader:release),
-    and its bytes come off the budget the way a scrolled-off one's do.
-]]
+-- A pack's tiles released and the pack forgotten (the next choose() asks
+-- resolve() again). From pump() only. An in-flight read is cancelled with its
+-- tile and its bytes leave the budget.
 local function dropPack(pack)
     for _, rec in pairs(pack.recs or {}) do
-        -- A texture created for an in-flight tile is drawn by get() before the
-        -- next pump calls it resident, so both kinds may be in the last frame.
+        -- A texture made for an in-flight tile can be drawn before the next pump
+        -- calls it resident: both kinds may be in the last frame.
         local tex = loaded[rec.name]
         if tex ~= nil then
             loaded[rec.name] = nil          -- nothing hands it out again
@@ -343,9 +308,8 @@ local function releaseTexture(tex)
     if not ok then log.warn('releasing a reset tile failed: %s', tostring(err)) end
 end
 
---- The graveyard's textures whose last frame is gone: a render has happened
---- since the drop (its frame, without them, was presented before this pump),
---- or GRAVE_TIMEOUT passed without one.
+--- The graveyard's textures whose last frame is gone: a render since the drop,
+--- or GRAVE_TIMEOUT without one.
 local function buryGraveyard()
     for i = #graveyard, 1, -1 do
         local g = graveyard[i]
@@ -356,9 +320,8 @@ local function buryGraveyard()
     end
 end
 
---- Drop a pack's tiles and look at it again: a toggle switched, a pack just
---- installed (picked up at once instead of after RECHECK), or one about to be
---- removed (released first). Takes effect at the next pump().
+--- Drop a pack's tiles and look at it again (a toggle, a fresh install, a pack
+--- about to be removed). At the next pump().
 function M.reset(key)
     resetQueue[key] = true
 end

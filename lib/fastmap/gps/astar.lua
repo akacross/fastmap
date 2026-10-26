@@ -1,41 +1,24 @@
 --[[
-    autobind.gps.astar - incremental A* over the CSR node graph.
+    fastmap.gps.astar - incremental A* over the CSR node graph. begin() builds
+    a state, step() spends a bounded number of expansions (or a wall-clock
+    budget) and returns 'running' until done; nothing is allocated per step.
 
-    The search is resumable: begin() builds a state object, step() spends a
-    bounded number of expansions (or a wall-clock budget) on it and returns
-    'running' until it finishes. Nothing is allocated per step, so a cross-map
-    search spread over six frames costs the GC nothing.
+    Against retail CPathFind::DoPathSearch (0x4515D0): the same flood-fill
+    reachability gate and edge set; the cost is the true 3D link length
+    rather than m_pLinkLengths' rounded byte (a rounded copy of it:
+    distance/byte is 1.0 at p1, 1.05 at the median over 143,622 links) -
+    Gps.UseGameLinkLengths uses the byte. The flag weights are ours.
 
-    Relation to the retail router (CPathFind::DoPathSearch, 0x4515D0):
-      - Same reachability gate. DoPathSearch bails when the two nodes'
-        m_nFloodFill differ, and so does begin().
-      - Same graph and same edge set (m_pNodeLinks via the CSR arrays).
-      - Different cost. Retail sums m_pLinkLengths, a rounded byte per link,
-        and runs a bucketed Dijkstra keyed on that integer distance. Here the
-        base cost is the true 3D length between the two nodes (the byte turns
-        out to be a rounded copy of it: measured over all 143,622 links in a
-        stock install the ratio distance/byte is 1.0 at the first percentile
-        and 1.05 at the median, with the spread all coming from links under a
-        unit long). Set Gps.UseGameLinkLengths to use the byte instead and
-        reproduce retail ordering exactly.
-      - Flag weights are ours. Retail does not weight nodes at all; it does not
-        need to, because it is picking a lane for a traffic car, not a route
-        for a player.
-
-    Admissibility: every weight above 1.0 only ever makes an edge dearer, so
-    the straight-line heuristic stays admissible against them. The two things
-    that can make an edge CHEAPER than its geometric length are the highway
-    bias (CostHighway < 1) and the game link-length byte (which can be as low
-    as half the true distance). hScale folds both in, so the heuristic never
-    over-estimates and A* still returns the true optimum.
+    Admissibility: weights above 1.0 only make edges dearer. The game
+    link-length byte (as low as half the true distance) can make one
+    cheaper; hScale folds that in, so A* still returns the optimum.
 ]]
 
 local ffi = require('ffi')
--- MoonLoader exposes `bit` as a global; plain LuaJIT (the host test runner)
--- does not. Bind it either way.
+-- `bit` is a MoonLoader global; plain LuaJIT (the host tests) requires it.
 local bit = rawget(_G, 'bit') or require('bit')
 
-local M = { _VERSION = '0.1.0' }
+local M = { _VERSION = '0.1.1' }
 
 local band, rshift = bit.band, bit.rshift
 local sqrt, min, floor = math.sqrt, math.min, math.floor
@@ -47,15 +30,15 @@ local FLAG_ROADBLOCK    = nodesM.FLAG_ROADBLOCK
 local FLAG_WATER        = nodesM.FLAG_WATER
 local FLAG_HIGHWAY      = nodesM.FLAG_HIGHWAY
 
--- Worst case ratio of true distance to the stored link-length byte, measured
--- over a stock install: max 2.0 exactly. 0.45 leaves margin for a modded mesh.
+-- Worst true-distance / link-byte ratio in a stock install is 2.0; 0.45 leaves
+-- margin for a modded mesh.
 local GAME_LENGTH_H_SCALE = 0.45
 
 local STATE_OPEN, STATE_CLOSED = 1, 2
 
 -- ---------------------------------------------------------------------------
--- Per-graph scratch. Allocated once and reused for every search on that graph;
--- `visit` plus a generation counter replaces clearing 30k entries per run.
+-- Per-graph scratch, reused for every search; `visit` plus a generation
+-- counter replaces clearing 30k entries per run.
 -- ---------------------------------------------------------------------------
 local scratchCache = setmetatable({}, { __mode = 'k' })
 
@@ -137,24 +120,14 @@ end
 -- ---------------------------------------------------------------------------
 
 --[[
-    Turn the live Gps config table into plain numbers. Doing this once per
-    search keeps every cdata index out of the inner loop, which is the single
-    biggest win available here: `Gps.CostWater[0]` inside the relaxation would
-    run 60k+ times per cross-map route.
-]]
---[[
-    `mode` is what the player is travelling in, and it changes two decisions
-    the way CPathFind::DoPathSearch's own arguments do:
+    The live Gps config as plain numbers, once per search (no cdata index in
+    the inner loop). `mode`:
 
       'road'  - the default.
-      'water' - a boat. DoPathSearch takes a `waterPath` flag that swaps it
-                onto the water nodes entirely; here the water penalty is
-                inverted, so the boat lanes are free and dry land is what
-                costs. Snapping has to allow water nodes too (see init).
-      'free'  - a bicycle or on foot. GTA-GPS-Redux passes sameLaneOnly=false
-                for VEHICLE_BMX, and it is right: a cyclist is not held to the
-                direction of traffic, so routing them the long way round a
-                one-way system is just wrong.
+      'water' - a boat: the water penalty inverts (DoPathSearch's `waterPath`
+                swaps onto water nodes), so dry land costs.
+      'free'  - a bicycle or on foot: one-way rules off (GTA-GPS-Redux,
+                sameLaneOnly=false for VEHICLE_BMX).
 ]]
 function M.weightsFrom(cfg, mode)
     local w = {
@@ -174,8 +147,7 @@ function M.weightsFrom(cfg, mode)
         waterMode   = mode == 'water'
     }
     if mode == 'water' then
-        -- Boat lanes become the cheap thing and roads the expensive one. The
-        -- highway bias is meaningless on water, so it is switched off.
+        -- Boat lanes cheap, roads dear; no highway bias on water.
         w.landPenalty = w.water
         w.water = 1.0
         w.highway = 1.0
@@ -183,22 +155,9 @@ function M.weightsFrom(cfg, mode)
         w.oneWay = false
     end
 
-    --[[
-        The highway bias is applied as a PENALTY ON ORDINARY ROADS, not as a
-        discount on motorways, even though the setting reads as a discount.
-
-        The two are the same preference - the ratio between a motorway link and
-        an ordinary one is 1/CostHighway either way - but a multiplier below 1.0
-        makes an edge cheaper than its own length, which forces the straight-line
-        heuristic to be scaled down by the same factor to stay admissible. That
-        scaling is expensive: measured over four cross-map routes, dropping
-        CostHighway from 1.00 to 0.50 took expansions from 24,781 to 40,637
-        purely through the weakened heuristic. In game the search is limited by
-        the frame budget, so that is 1.6x the frames before a route appears.
-
-        Expressed as a penalty, every multiplier stays >= 1.0, hScale stays at
-        1.0, and the same preference costs nothing extra.
-    ]]
+    -- The highway bias is a PENALTY ON ORDINARY ROADS, not a motorway discount:
+    -- the same preference, but every multiplier stays >= 1.0, so the heuristic
+    -- keeps full strength (a 0.5 discount took expansions from 24,781 to 40,637).
     if w.highway > 0 and w.highway < 1.0 then
         w.nonHighway = 1.0 / w.highway
     else
@@ -217,30 +176,16 @@ end
 
 --[[
     begin(g, startIdx, goalIdx, weights) -> state | nil, err
-
-    Fails immediately (before any expansion) when the two nodes are in
-    different flood-fill groups, which is the cheap reachability test
-    DoPathSearch uses and the reason an island destination reports
-    "unreachable" instead of chewing through the whole graph first.
-]]
---[[
-    headingX/headingY, when given, is the unit vector the player is facing.
-    Picking the right start node is only half of not being told to turn round:
-    from a node on a two-way street both directions are still open, so the
-    FIRST link out of the start also carries a handicap when it heads back the
-    way you came. Same shape and same constant as retail's node scoring -
-    (1 - dot) * weight, so a full reversal costs 2 * weight world units.
-
-    Additive and never negative, so the heuristic stays admissible.
+    Fails before any expansion when the nodes are in different flood-fill
+    groups (DoPathSearch's cheap reachability test). headingX/headingY, the
+    unit vector the player faces, handicap the FIRST link out of the start by
+    (1 - dot) * weight (retail's node scoring), additive and never negative.
 ]]
 function M.begin(g, startArg, goalArg, weights, headingX, headingY, destPoint, srcPoint)
     if not g or g.count == 0 then return nil, 'graph not loaded' end
 
-    -- Both ends accept either a single node or a shortlist. A divided road is
-    -- two node chains ~19 units apart, so committing to the single nearest
-    -- node at either end is a coin toss between carriageways - and the wrong
-    -- one means driving past and looping back. Handing over the shortlist lets
-    -- the search pick whichever is actually cheap to reach.
+    -- Either end takes a node or a shortlist (a divided road's carriageways are
+    -- ~19 units apart); the search picks the cheap one.
     local starts = type(startArg) == 'table' and startArg or { startArg }
     local goals  = type(goalArg)  == 'table' and goalArg  or { goalArg }
     if #starts == 0 then return nil, 'no start node' end
@@ -253,12 +198,8 @@ function M.begin(g, startArg, goalArg, weights, headingX, headingY, destPoint, s
         if i < 0 or i >= g.count then return nil, 'destination node out of range' end
     end
 
-    -- Reachability: keep only the pairs that share a flood-fill group, the
-    -- same gate DoPathSearch uses.
-    -- Each end is filtered independently. Doing it in one nested loop and
-    -- breaking on the first match keeps only ONE goal, which silently turns
-    -- the whole shortlist back into a single-goal search - the bug that made
-    -- the first multi-goal measurements read as no improvement at all.
+    -- Reachability per end, each filtered on its own (one nested loop with a
+    -- break would keep only one goal).
     local liveStarts, liveGoals = {}, {}
     for _, si in ipairs(starts) do
         for _, gi in ipairs(goals) do
@@ -285,10 +226,9 @@ function M.begin(g, startArg, goalArg, weights, headingX, headingY, destPoint, s
     end
     s.heapLen = 0
 
-    -- The heuristic aims at the destination POINT, not at a node, so one
-    -- distance computation serves every goal. Subtracting the furthest goal's
-    -- offset from that point keeps it admissible: the true cost from v to the
-    -- nearest goal G is at least dist(v, point) - dist(point, G).
+    -- The heuristic aims at the destination POINT: minus the furthest goal's
+    -- offset it stays admissible (cost to the nearest goal G >= dist(v, point)
+    -- - dist(point, G)).
     local dx0, dy0, dz0
     if destPoint then
         dx0, dy0, dz0 = destPoint[1], destPoint[2], destPoint[3] or 0
@@ -329,8 +269,7 @@ function M.begin(g, startArg, goalArg, weights, headingX, headingY, destPoint, s
 
     local hScale = st.w.hScale
     for _, si in ipairs(liveStarts) do
-        -- Seeding cost: what it takes to reach that node from where the player
-        -- actually is, so a node on the far carriageway is not free.
+        -- Seed cost: reaching that node from where the player is.
         local seed = 0
         if srcPoint then
             local sdx, sdy = g.px[si] - srcPoint[1], g.py[si] - srcPoint[2]
@@ -358,21 +297,16 @@ function M.begin(g, startArg, goalArg, weights, headingX, headingY, destPoint, s
     return st
 end
 
---[[
-    step(st, maxExpand, deadline) -> status
-
-    maxExpand caps expansions this slice; deadline is an os.clock() value at
-    which to stop early (nil = no wall-clock cap). status is 'running',
-    'done' or 'failed'; on 'failed' st.err says why.
-]]
+-- step(st, maxExpand, deadline) -> status: at most maxExpand expansions, stopping
+-- at os.clock() deadline (nil = none). 'running', 'done' or 'failed' (st.err).
 function M.step(st, maxExpand, deadline)
     if st.status ~= 'running' then return st.status end
 
     local g, s, gen, w = st.g, st.s, st.gen, st.w
     local px, py, pz, flags = g.px, g.py, g.pz, g.flags
     local linkOff, linkTo, linkLen, linkRaw, linkNavi = g.linkOff, g.linkTo, g.linkLen, g.linkRaw, g.linkNavi
-    -- The ped graph has no navi table; its linkNavi is all -1, so the one-way
-    -- branch below never fires and these stay unused.
+    -- The ped graph has no navi table (linkNavi all -1): the one-way branch
+    -- never fires.
     local naviAttach, naviOpp, naviSame = g.naviAttach, g.naviOpp, g.naviSame
     local visit, gScore, cameFrom, cameLink, state = s.visit, s.gScore, s.cameFrom, s.cameLink, s.state
     local goalMark = s.goalMark
@@ -384,8 +318,7 @@ function M.step(st, maxExpand, deadline)
     local hScale = w.hScale
     local wDeadEnd, wWater, wRoadblock, wSwitched, wEmergency = w.deadEnd, w.water, w.roadblock, w.switchedOff, w.emergency
     local wNonHighway, highwayFrom, wWrongWay, oneWay, useRaw = w.nonHighway, w.highwayFrom, w.wrongWay, w.oneWay, w.useRaw
-    -- In boat mode the water/land roles swap: water is free and dry land is
-    -- what costs. nil on land, so the branch below folds away.
+    -- Boat mode: dry land costs. nil on land.
     local wLand = w.landPenalty
 
     local budget = maxExpand or 3000
@@ -393,26 +326,10 @@ function M.step(st, maxExpand, deadline)
     local sinceClockCheck = 0
     st.slices = st.slices + 1
 
-    --[[
-        How many expansions to run between clock reads.
-
-        This used to be a fixed 256, and in game that turned out to BE the
-        per-frame limit rather than the budget: a live capture showed 11,876
-        expansions spread over 941 ms, which is ~46 frames of exactly 256. One
-        chunk was already overrunning the 3 ms budget, so the loop checked the
-        clock once, found it late, and returned - never mind that
-        MaxExpandPerFrame allowed ten times as much.
-
-        So the chunk sizes itself from how long the previous one actually took.
-        A slow frame backs off (it cannot overshoot by more than one chunk) and
-        a fast one uses the whole budget instead of stopping at 256. It carries
-        across slices on the search state, because the per-expansion cost of a
-        given machine does not change between frames.
-
-        MaxExpandPerFrame is still the hard cap, which also means a coarse
-        os.clock() (some Windows configurations tick at 15.6 ms, and a 3 ms
-        budget is invisible to that) cannot let a slice run away.
-    ]]
+    -- The chunk between clock reads sizes itself from the previous chunk's time
+    -- (a fixed 256 became the per-frame limit), carried across slices.
+    -- MaxExpandPerFrame stays the hard cap (a 15.6 ms os.clock() tick cannot
+    -- see a 3 ms budget).
     -- tan of the gradient beyond which a link is "a wall, not a road"
     local steepTan = math.tan(math.rad(w.steepAngle or 25.0))
     local wSteep = w.steep or 1.0
@@ -426,8 +343,7 @@ function M.step(st, maxExpand, deadline)
             st.err = 'no route found (search exhausted every reachable node)'
             return st.status
         end
-        -- Lazy deletion: a node can sit in the heap several times, once per
-        -- improvement. Skip the stale copies.
+        -- Lazy deletion: skip a node's stale heap copies.
         if state[u] ~= STATE_CLOSED then
             state[u] = STATE_CLOSED
             st.expanded = st.expanded + 1
@@ -444,19 +360,9 @@ function M.step(st, maxExpand, deadline)
             local ux, uy, uz = px[u], py[u], pz[u]
             for li = linkOff[u], linkOff[u + 1] - 1 do
                 local v = linkTo[li]
-                --[[
-                    v is read out of the graph and then used as an INDEX into
-                    per-node arrays that are written to below. An out-of-range
-                    value here is not a wrong route, it is an out-of-bounds
-                    write into the Lua heap: it corrupts the allocator's free
-                    list and crashes later, somewhere unrelated, inside
-                    lj_alloc's tree walk.
-
-                    nodes.validateGraph checks this for the whole graph at load
-                    so it should never fire. It stays because the cost is one
-                    comparison per edge against a cached upvalue, and the
-                    failure it prevents is unattributable when it happens.
-                ]]
+                -- v becomes an index for writes below: out of range would be
+                -- an out-of-bounds heap write. nodes.validateGraph already
+                -- guarantees it; one comparison keeps it impossible.
                 if v < 0 or v >= nodeCount then
                     st.status = 'failed'
                     st.err = string.format(
@@ -485,13 +391,10 @@ function M.step(st, maxExpand, deadline)
                     if band(fv, FLAG_SWITCHED_OFF) ~= 0 then mult = mult * wSwitched end
                     if band(rshift(fv, 20), 0xF) == 1 then mult = mult * wEmergency end
 
-                    -- Highway bias, applied only while there is still a long
-                    -- way to go. This mirrors the retail preference for
-                    -- trunk roads on a long haul without dragging a two-block
-                    -- hop onto a freeway and back off it.
-                    -- Gradient. dz over ground run; past steepTan the link is
-                    -- a bank rather than a road and gets dearer the steeper it
-                    -- is. See config: 0.086% of links are affected.
+                    -- Highway bias only while there is a long way to go (no
+                    -- freeway detour for a two-block hop). Gradient: past
+                    -- steepTan a link is a bank, dearer the steeper (0.086% of
+                    -- links).
                     local rdx, rdy = px[v] - ux, py[v] - uy
                     local run = sqrt(rdx * rdx + rdy * rdy)
                     if run > 0.01 then
@@ -510,35 +413,15 @@ function M.step(st, maxExpand, deadline)
                         mult = mult * wNonHighway
                     end
 
-                    -- One-way check. The navi node for a segment sits at its
-                    -- midpoint with m_dir pointing at m_attachedTo (verified
-                    -- against all 31,466 navi nodes in a stock install: the
-                    -- dot product with attachedTo - naviPos is 0.999 mean,
-                    -- zero counter-examples).
-                    --
-                    -- Which lane field is OURS does NOT follow from that
-                    -- geometry, and this file used to assume it did: navi
-                    -- attached to v runs with m_dir, so read m_numSameDirLanes.
-                    -- CPathFind::DoPathSearch's `sameLaneOnly` branch reads it
-                    -- the other way up, and an earlier revision explained that
-                    -- away as DoPathSearch searching backwards. It is not that.
-                    -- DoPathSearch is right and the geometric argument is
-                    -- wrong, which San Andreas itself settles:
-                    --
-                    --   1,800 divided-carriageway pairs (one-way highway
-                    --   segments with an antiparallel neighbour 15-20 units
-                    --   away across a median). Under the geometric reading,
-                    --   the ONCOMING carriageway lies to the RIGHT of the
-                    --   direction it calls legal, on 1,800 of 1,800 - i.e. it
-                    --   has the whole map driving on the left. San Andreas
-                    --   drives on the right. Read the fields the way
-                    --   DoPathSearch does and all 1,800 land on the left.
-                    --
-                    -- Getting this backwards does not just mislabel one-way
-                    -- streets: with both carriageways in the graph, the router
-                    -- simply takes the other one, so a motorway leg comes out
-                    -- on the wrong side of the median. gps_test asserts the
-                    -- 1,800 directly.
+                    -- One-way check. The navi node sits at the segment's
+                    -- midpoint with m_dir pointing at m_attachedTo (all 31,466
+                    -- in a stock install). Which lane field is OURS is read as
+                    -- DoPathSearch's `sameLaneOnly` branch reads it: across
+                    -- 1,800 divided-carriageway pairs that puts oncoming
+                    -- traffic on the left (San Andreas drives on the right);
+                    -- the geometric reading would put all 1,800 on the right,
+                    -- and the router would take the wrong carriageway.
+                    -- gps_test asserts the 1,800.
                     if oneWay and naviAttach ~= nil then
                         local ni = linkNavi[li]
                         if ni >= 0 then
@@ -555,8 +438,8 @@ function M.step(st, maxExpand, deadline)
                     end
 
                     local extra = 0
-                    -- First move only: leaving the start node against the way
-                    -- the player is facing is worth up to 2 * weight units.
+                    -- First move only: leaving the start against the player's
+                    -- facing costs up to 2 * weight.
                     if hx and cameFrom[u] < 0 then
                         local ex, ey = px[v] - ux, py[v] - uy
                         local el = sqrt(ex * ex + ey * ey)
@@ -614,15 +497,9 @@ function M.step(st, maxExpand, deadline)
     return st.status
 end
 
---[[
-    Reconstruct the finished path.
-
-    Returns two FFI arrays and a count: node indices from start to goal, and
-    the link index that was taken INTO each node (-1 for the first). The link
-    index is what route.lua needs for lane offsetting, and carrying it out of
-    the search is free - re-deriving it later would mean a linear scan of the
-    source node's links per segment.
-]]
+-- Reconstruct the finished path: two FFI arrays and a count - node indices from
+-- start to goal, and the link taken INTO each node (-1 for the first), which
+-- route.lua needs for lane offsetting.
 function M.reconstruct(st)
     if st.status ~= 'done' then return nil, 0 end
     local s = st.s

@@ -1,7 +1,5 @@
 --[[
-    autobind.gps - GPS routing for autobind's FastMap.
-
-    Public surface (the whole module is reached through this table):
+    fastmap.gps - GPS routing for FastMap.
 
         Gps.isReady()                                  -> bool
         Gps.setDestination(x, y, z [, label])          -> ok, err
@@ -14,19 +12,13 @@
                                                             remainingDistance, eta, nextTurn }
         Gps.onArrival(fn) / Gps.onRecalculate(fn)
 
-    Naming: the module table is `gpsM` at the require site and the persisted
-    config table is the `Gps` global, following the Speedo/Gearbox pattern. The
-    existing `FastMap` global and lib/autobind/fastmap.lua keep their meaning -
-    this draws onto them, it does not replace them.
-
-    Nothing here touches the network. It reads the game's own radar trace array
-    to find the map waypoint and it reads path nodes off disk; it sends no
-    packets and hooks nothing.
+    The module is `gpsM` at the require site; `Gps` is the persisted config
+    global. It reads the radar trace array (the map waypoint) and path nodes
+    from disk; it sends nothing and hooks nothing.
 ]]
 
 local ffi = require('ffi')
--- MoonLoader exposes `bit` as a global; plain LuaJIT (the host test runner)
--- does not. Bind it either way.
+-- `bit` is a MoonLoader global; plain LuaJIT (the host tests) requires it.
 local bit = rawget(_G, 'bit') or require('bit')
 
 local nodesM  = require('fastmap.gps.nodes')
@@ -36,28 +28,20 @@ local poiM    = require('fastmap.gps.poi')
 local cfgM    = require('fastmap.gps.config')
 local renderM = require('fastmap.gps.render_map')
 
-local M = { _VERSION = '0.1.1' }  -- 0.1.1: logs through akacross.log, never print
+local M = { _VERSION = '0.1.2' }
 
 local band = bit.band
 local sqrt, floor, max, min = math.sqrt, math.floor, math.max, math.min
 
 -- ---------------------------------------------------------------------------
--- Game memory
---
--- One struct, and it is read-only. The address table:
+-- Game memory (read-only):
 --
 --   symbol                    address     what
 --   CRadar::ms_RadarTrace     0xBA86F0    175 x 0x28, the radar blips
 --
--- Verified two ways: gta-reversed's Radar.h declares it at that address with
--- VALIDATE_SIZE(tRadarTrace, 0x28), and 0xBA86F0 + 175 * 0x28 == 0xBAA248,
--- which is exactly where vec2DRadarOrigin begins - the next symbol is butted
--- against the array, so neither the base nor the count can be off. The same
--- table and the same reasoning are in docs/RADAR_MEMORY.md.
---
--- The type is named gpsRadarTrace rather than tRadarTrace because
--- autobind.fastmap already cdef'd that name into this Lua state and ffi.cdef
--- refuses to redefine a struct tag.
+-- gta-reversed's Radar.h (VALIDATE_SIZE(tRadarTrace, 0x28)), and 0xBA86F0 +
+-- 175 * 0x28 == 0xBAA248 where vec2DRadarOrigin begins (docs/RADAR_MEMORY.md).
+-- Named gpsRadarTrace: fastmap already cdef'd tRadarTrace in this state.
 -- ---------------------------------------------------------------------------
 ffi.cdef[[
 typedef struct {
@@ -87,9 +71,7 @@ local BLIP_TYPE_COORD = 4              -- eBlipType, m_Flags2 bits 2..5
 local radarTrace = nil
 local function traces()
     if radarTrace == nil then
-        -- MOONDEV is the entry's desktop-runtime flag: calling into game
-        -- memory there is fatal, so the whole layer stays nil and every
-        -- consumer below treats that as "no waypoint".
+        -- MOONDEV: game memory is off limits, so no waypoint.
         if MOONDEV then return nil end
         local ok, ptr = pcall(ffi.cast, 'gpsRadarTrace*', RADAR_TRACE_ADDR)
         if not ok then return nil end
@@ -126,8 +108,7 @@ local state = {
 
 local paths = { cache = nil, poi = nil }
 
--- The script's logger, area `gps` (/fm log gps); a console logger when the
--- module runs on its own (the host tests).
+-- The script's logger, area `gps` (/fm log gps); a console logger in the tests.
 local logGps = require('akacross.log').scope('gps')
 local function log(fmt, ...)
     local msg = select('#', ...) > 0 and string.format(fmt, ...) or fmt
@@ -168,22 +149,17 @@ local function playerPos()
 end
 
 --[[
-    What the player is travelling in, as the weight/snap mode astar and
-    findClosestNode take. Mirrors the decisions GTA-GPS-Redux feeds into
-    CPathFind::DoPathSearch from the vehicle class:
+    What the player travels in, as astar's weight mode and findClosestNode's
+    snap (as GTA-GPS-Redux feeds CPathFind::DoPathSearch):
 
       boat     -> water routing (its `waterPath` argument)
-      bicycle  -> roads, but one-way ignored (GPS-Redux passes
-                  sameLaneOnly=false for VEHICLE_BMX)
-      on foot  -> the PED path network if it has been built, which is a
-                  different graph entirely: pavements, alleys and shortcuts
-                  rather than carriageways. Falls back to the road graph when
-                  Gps.PedGraph is off.
+      bicycle  -> roads, one-way ignored (sameLaneOnly=false for VEHICLE_BMX)
+      on foot  -> the PED network (pavements, alleys) when built; the roads
+                  when Gps.PedGraph is off
       else     -> normal road rules, motorbikes included
 
-    The three BMX models are the whole of SA's VEHICLE_BMX class, which is why
-    they can be listed rather than tested - MoonLoader exposes
-    isThisModelABoat/ACar/APlane/AHeli but has no bicycle predicate.
+    The three BMX models are SA's whole VEHICLE_BMX class (MoonLoader has no
+    bicycle predicate).
 ]]
 local BICYCLE_MODELS = { [481] = true, [509] = true, [510] = true }
 
@@ -202,17 +178,9 @@ local function travelMode()
     return 'road'
 end
 
---[[
-    The graph and the weight mode a travel mode implies.
-
-    On foot the right answer is the ped network, not the roads: it is a
-    separate 37,650-node graph in the same files, and it is what pavements and
-    alleys live in. It is only there when Gps.PedGraph is on, because it costs
-    another ~1.8 MB, so this falls back to the roads when it is not.
-
-    'free' is the weight mode for anything not driving in a lane - one-way
-    rules off, no lane offset.
-]]
+-- The graph and weight mode a travel mode implies. On foot: the ped network
+-- (37,650 nodes, ~1.8 MB more, only with Gps.PedGraph). 'free': one-way rules
+-- off, no lane offset.
 local function graphFor(mode)
     local gs = state.graphs
     if not gs then return nil, 'road' end
@@ -223,14 +191,8 @@ local function graphFor(mode)
     return gs.veh, mode, 'road'
 end
 
---[[
-    The unit vector the player is facing, or nil.
-
-    CPlaceable::GetHeading is `atan2(-fwd.x, fwd.y)`, so inverting it gives
-    forward = (-sin, cos) with the angle in radians. MoonLoader hands the angle
-    back in degrees. In a vehicle the vehicle's own heading is what matters -
-    on a bike or in a car the ped can be facing slightly elsewhere.
-]]
+-- The unit vector the player (or the vehicle) faces, or nil. GetHeading is
+-- atan2(-fwd.x, fwd.y), so forward = (-sin, cos); MoonLoader gives degrees.
 local function playerHeading()
     if MOONDEV or not Gps.HeadingBias[0] then return nil end
     local ok, ped = pcall(function() return PLAYER_PED end)
@@ -298,14 +260,10 @@ local function adoptBuild(built, fromCache)
     state.stats.fromCache = fromCache and true or false
 end
 
---[[
-    The loader. Runs in its own thread so the render thread never sees it:
-    the coroutine yields whenever it has spent Gps.FrameBudgetMs inside a
-    frame, and this loop wait(0)s on every yield.
-]]
+-- The loader, in its own thread: the coroutine yields after Gps.FrameBudgetMs
+-- in a frame, and this loop wait(0)s on each yield.
 local function loaderThread()
-    -- state.building was already set by M.start(); every exit path below has to
-    -- clear it.
+    -- M.start() set state.building; every exit clears it.
     local t0 = os.clock()
 
     local dir, derr = nodesM.resolvePathsDir()
@@ -316,8 +274,8 @@ local function loaderThread()
         return
     end
 
-    -- Cache first. The fingerprint read is 64 small reads; if it matches, the
-    -- whole graph arrives as one file read and a handful of pointer casts.
+    -- Cache first: a matching fingerprint (64 small reads) loads the graph in
+    -- one read and a few casts.
     if Gps.UseCache[0] then
         local fp = nodesM.fingerprint(dir)
         local cached, cerr = nodesM.readCache(paths.cache, fp)
@@ -386,12 +344,8 @@ local function loadPoi()
     state.poiLoaded = true
 end
 
---[[
-    Adopt the game's own zone names. getSubZoneName resolves the GXT key at a
-    position, so asking it at each zone centroid turns the 169 built-in keys
-    into display names in whatever language the client's GXT is - which is also
-    what makes non-English location names match without shipping a dictionary.
-]]
+-- The game's own zone names: getSubZoneName at each zone centroid turns the 169
+-- built-in GXT keys into names in the client's language.
 local function harvestZoneNames()
     if state.poiHarvested or MOONDEV then return end
     if type(getSubZoneName) ~= 'function' then return end
@@ -413,9 +367,7 @@ end
 -- Destination resolution
 -- ---------------------------------------------------------------------------
 
--- The live map waypoint, from the radar trace array. A waypoint is a coord
--- blip carrying RADAR_SPRITE_WAYPOINT; CRadar::DrawBlips gives it its own
--- sweep of the array precisely because it is a special case.
+-- The live map waypoint: a coord blip with RADAR_SPRITE_WAYPOINT.
 function M.getWaypoint()
     local t = traces()
     if not t then return nil end
@@ -428,9 +380,8 @@ function M.getWaypoint()
     return nil
 end
 
--- Last known position of a SA-MP player. Streamed players come from the ped
--- pool; off-stream ones only exist as a BLIP_COORD trace whose m_nColour holds
--- the player id, which is SA-MP's own convention (see docs/RADAR_MEMORY.md).
+-- Last known position of a SA-MP player: the ped pool when streamed, else the
+-- BLIP_COORD trace whose m_nColour holds the player id (docs/RADAR_MEMORY.md).
 function M.getPlayerPosition(playerId)
     if MOONDEV then return nil end
     local ok, exists, ped = pcall(sampGetCharHandleBySampPlayerId, playerId)
@@ -469,41 +420,23 @@ local function startSearch(destX, destY, destZ, label, isRecalc, destZKnown)
 
     local snap = Gps.SnapRadius[0]
     local zTol = Gps.SnapZTolerance[0]
-    -- A boat has to snap to the water nodes it is actually floating on, so the
-    -- land-only filter is dropped in that mode.
+    -- A boat snaps to water nodes.
     local excludeWater = mode ~= 'water'
 
-    -- Your own height is real and accurate, so snap on your own deck. Without
-    -- the gate, standing on the street under the elevated freeway snapped to
-    -- the freeway 14 units up and the route started on a motorway you cannot
-    -- get onto from there.
-    -- Facing direction feeds both the snap and the first link of the search,
-    -- so a route does not open by telling you to turn round.
+    -- Your own height is real: snap on your own deck. Facing feeds the snap and
+    -- the first link, so a route does not open with a U-turn.
     local hx, hy = playerHeading()
     local hw = Gps.HeadingWeight[0]
-    --[[
-        The START stays a single node, unlike the destination.
-
-        A shortlist works at the far end because any of those nodes is a fine
-        place to arrive. It does not work here: the seed cost for a candidate
-        is the straight-line distance to it, and that badly understates what it
-        costs to actually GET there - a node on the opposite carriageway is 19
-        units away and a U-turn's drive. Letting the search choose freely made
-        routes start up to 37 units from the player, outside the corridor,
-        which reads as being off-route the moment the route appears.
-
-        The heading bias is what disambiguates this end, and unlike a shortlist
-        it is measured: it changes which way the route leaves in 4% of cases at
-        a worst cost of +26 units.
-    ]]
+    -- The start is a single node: a shortlist's seed cost (straight-line)
+    -- understates a node across the median, and routes started outside the
+    -- corridor. The heading bias picks this end instead.
     local startIdx = nodesM.findClosestNode(g, px, py, pz, snap, excludeWater, 'deck', zTol,
         hx, hy, hw)
     if startIdx < 0 then
         return false, string.format('no road within %.0f units of you', snap)
     end
-    -- Kept for the log and /gpsdiag. A large distance or height delta here is
-    -- the signature of "there is no road where I am standing", which is what
-    -- makes a route appear to start up a wall.
+    -- For the log and /fgps diag: a large distance or height delta means there
+    -- is no road where you stand.
     state.lastSnap = {
         candidates = 1,
         goalCandidates = 1,   -- filled in once the destination shortlist exists
@@ -513,11 +446,8 @@ local function startSearch(destX, destY, destZ, label, isRecalc, destZKnown)
         highway = band(g.flags[startIdx], 0x2000) ~= 0
     }
 
-    -- The destination is a different problem. A map waypoint carries whatever
-    -- z the click produced (routinely 0) and a POI is a zone centroid with no
-    -- height at all, so height is IGNORED rather than trusted - feeding a fake
-    -- z into a 3D search biases the result towards whichever road nearby sits
-    -- lowest. Only a caller that says its z is real gets the deck treatment.
+    -- The destination's z is usually a placeholder (a click, a centroid): height
+    -- is ignored unless the caller says its z is real.
     local goalList = nodesM.findClosestNodes(g, destX, destY, destZ or 0, snap * 2.5, excludeWater,
         destZKnown and 'deck' or 'flat', zTol, nil, nil, nil, Gps.SnapCandidates[0])
     if #goalList == 0 then
@@ -549,16 +479,9 @@ local function startSearch(destX, destY, destZ, label, isRecalc, destZKnown)
     return true
 end
 
---[[
-    Public: route to a world position.
-
-    zKnown says whether `z` is a real height or a placeholder. It decides
-    whether the destination snaps on its own deck or with height ignored, which
-    on a map with stacked roads is the difference between the road you meant and
-    the one underneath it. Callers that got their z from the world (a player's
-    coordinates, an explicit /gps x y z) pass true; a map click or a zone
-    centroid passes false, which is also the default.
-]]
+-- Route to a world position. zKnown: `z` is a real height (a player's
+-- coordinates, an explicit /fgps x y z) and the destination snaps on its deck;
+-- false (a map click, a zone centroid; the default) ignores height.
 function M.setDestination(x, y, z, label, zKnown)
     if not Gps.Enable[0] then return false, 'FastMap GPS is disabled' end
     if state.failed then return false, state.failed end
@@ -578,11 +501,8 @@ function M.setDestination(x, y, z, label, zKnown)
     return ok, err
 end
 
---[[
-    Public: route by name. Returns (true) on a decisive match, or
-    (false, matches) with the ranked shortlist when it is ambiguous, or
-    (false, "string") on a hard failure. The caller tells them apart by type.
-]]
+-- Route by name: true on a decisive match, (false, matches) with the ranked
+-- shortlist when ambiguous, (false, "string") on failure.
 function M.setDestinationByName(query)
     if not Gps.Enable[0] then return false, 'FastMap GPS is disabled' end
     loadPoi()
@@ -606,8 +526,7 @@ end
 function M.routeToWaypoint()
     local x, y, z = M.getWaypoint()
     if not x then return false, 'no map waypoint is set' end
-    -- A waypoint dropped on the map carries whatever z the click produced,
-    -- which is routinely 0 and never the height of the road under it.
+    -- A waypoint's z is whatever the click produced.
     state.requestFromWaypoint = true
     local ok, err = M.setDestination(x, y, z, 'Waypoint', false)
     state.requestFromWaypoint = false
@@ -680,8 +599,8 @@ local function finishSearch(pending)
         return
     end
     r.label = pending.label
-    -- Keep the requested destination, not the snapped node: the HUD should say
-    -- where you asked to go and the arrival test should use that point.
+    -- The requested destination, not the snapped node: the HUD and the arrival
+    -- test use where you asked to go.
     r.dest.x, r.dest.y, r.dest.z = pending.dest.x, pending.dest.y, pending.dest.z
     r.destZKnown = pending.destZKnown
     r.fromWaypoint = pending.fromWaypoint
@@ -689,25 +608,20 @@ local function finishSearch(pending)
     r.weightMode = pending.weightMode
     r.lastRecalc = os.clock()
 
-    -- Snap once immediately. Without this the route draws whole - including the
-    -- part already behind the player - until the first scheduled progress
-    -- update, which is up to Gps.ResnapFrames frames away.
+    -- Snap once now, or the part behind the player draws until the first
+    -- scheduled update.
     local px, py = playerPos()
     if px then
         routeM.updateProgress(r, px, py, routeM.optsFrom(Gps, pending.weightMode))
-        -- The corridor is measured from what this route managed, not from
-        -- zero. Parked 60 units from the nearest road, every possible route
-        -- starts 60 units away, and a flat corridor would call that "off
-        -- route" forever and recompute the same thing every few seconds.
+        -- The corridor is measured from what this route managed: parked 60
+        -- units from a road, every route starts 60 units away.
         r.baseOffDist = r.offDist
     end
 
     state.route = r
 
-    -- `ms` is wall clock from request to route, so it counts the frames waited
-    -- as well as the work. `slices` and `chunk` are what separate the two: a
-    -- high slice count with a low chunk means the search is being starved by
-    -- the frame budget, not by the size of the graph.
+    -- `ms` is wall clock from request to route; `slices` and `chunk` tell a
+    -- search starved by the frame budget from a large graph.
     local ms = (os.clock() - pending.started) * 1000
     local st = pending.st
     if pending.isRecalc then
@@ -726,8 +640,7 @@ local function finishSearch(pending)
             (snap and snap.highway) and ' HIGHWAY' or '',
             snap and snap.candidates or 1, snap and snap.goalCandidates or 1,
             st.expanded, st.slices, st.chunk, ms)
-        -- Say it out loud when the route cannot start where you are: otherwise
-        -- the line simply appears somewhere else and looks like a bug.
+        -- Said when the route cannot start where you are.
         if snap and snap.dist > Gps.CorridorWidth[0] then
             chat(string.format('GPS: no road right here - the route starts %s away%s.',
                 routeM.formatDistance(snap.dist, Gps.Units[0] == 1),
@@ -736,15 +649,9 @@ local function finishSearch(pending)
     end
 end
 
---[[
-    One frame of work: pump an in-flight search, then update the live route.
-
-    Both halves are bounded. The search gets Gps.MaxExpandPerFrame expansions
-    or Gps.FrameBudgetMs of wall clock, whichever comes first, and resumes next
-    frame with its state intact. The progress update only runs every
-    Gps.ResnapFrames frames, because snapping to the polyline is the only
-    O(route length) thing in here.
-]]
+-- One frame of work: pump an in-flight search (Gps.MaxExpandPerFrame
+-- expansions or Gps.FrameBudgetMs, whichever first), then update the live
+-- route (every Gps.ResnapFrames frames: snapping is O(route length)).
 function M.tick()
     if not Gps or not Gps.Enable[0] then return end
     state.frame = state.frame + 1
@@ -803,10 +710,8 @@ function M.tick()
             chat('GPS: arrived at %s.', r.label or 'your destination')
         end
         fire(state.onArrival, M.getRoute())
-        -- Drop the map waypoint too, but only when the route came from one.
-        -- GTA-GPS-Redux does the same inside its removeRadius, and it is the
-        -- behaviour that stops a stale marker sitting on the map after you
-        -- have already got there.
+        -- Drop the map waypoint too when the route came from one
+        -- (GTA-GPS-Redux's removeRadius).
         if Gps.ClearWaypointOnArrival[0] and r.fromWaypoint and not MOONDEV then
             pcall(removeWaypoint)
         end
@@ -900,11 +805,8 @@ end
 -- Lifecycle
 -- ---------------------------------------------------------------------------
 
---[[
-    init(core) - called once from the entry after the config tables exist.
-    `core` supplies Paths so the cache and the POI file land next to the other
-    autobind config.
-]]
+-- init(core): once, after the config tables exist. `core.Paths` places the cache
+-- and the POI file.
 function M.init(core)
     paths.cache = core.Paths.settings .. 'gps_graph.bin'
     paths.poi   = core.Paths.settings .. 'gps_poi.json'
@@ -921,18 +823,13 @@ function M.init(core)
     return M
 end
 
---[[
-    Kick off the loader. Safe to call repeatedly; it no-ops while a build is in
-    flight or already done. The thread exits by falling off the end of
-    loaderThread - never by terminating itself, which corrupts the scheduler.
-]]
+-- Kick off the loader; a no-op while a build runs or is done. The thread ends
+-- by returning, never by terminating itself.
 function M.start()
     if state.ready or state.building then return end
     state.failed = nil
-    -- Claim the slot BEFORE the thread exists. lua_thread.create only queues
-    -- the body, so a second start() in the same frame (init plus a /gpsrebuild,
-    -- say) would otherwise spawn a second loader: two full parses racing each
-    -- other and both writing the cache file.
+    -- Claim the slot before the thread exists: lua_thread.create only queues
+    -- the body, so two starts in a frame would race two parses.
     state.building = true
     lua_thread.create(function()
         local ok, err = pcall(loaderThread)
@@ -944,8 +841,8 @@ function M.start()
     end)
 end
 
--- Drop the graph and the cache and rebuild from the DAT files. Wired to
--- /gpsrebuild for when a path mesh has been swapped under a live install.
+-- Drop the graph and the cache and rebuild from the DAT files (/fgps rebuild:
+-- a path mesh swapped under a live install).
 function M.rebuild()
     M.clear()
     state.ready = false

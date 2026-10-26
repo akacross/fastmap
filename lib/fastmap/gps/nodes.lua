@@ -1,52 +1,39 @@
 --[[
-    autobind.gps.nodes - NODES*.DAT parsing, graph construction and the binary
-    graph cache.
+    fastmap.gps.nodes - NODES*.DAT parsing, graph construction and the binary
+    graph cache. From disk, not memory: CPathFind keeps only the areas around
+    the player resident, and a cross-map route needs all 64.
 
-    Why disk and not memory: CPathFind streams path node areas with the world.
-    Only the areas around the player are resident (m_pPathNodes[area] is null
-    for the rest), so a memory-only read cannot see the far side of the map and
-    cannot produce a cross-map route. The 64 files on disk are the whole graph.
-
-    Layout ground truth is CPathFind::LoadPathFindData (0x4529F0) in the
-    gta-reversed decompilation, NOT the GTAMods wiki page - the wiki's section
-    order for the trailing blocks is wrong. The loader reads, in order:
+    Layout per CPathFind::LoadPathFindData (0x4529F0, gta-reversed; the
+    GTAMods wiki's order for the trailing blocks is wrong):
 
         uint32 numNodes, numVehicleNodes, numPedNodes, numNaviNodes, numLinks
         CPathNode      [numNodes]           28 bytes each
         CCarPathLink   [numNaviNodes]       14 bytes each
-        -- the next four blocks only when numLinks > 0, and note that three of
-        -- them are sized numLinks + NUM_DYNAMIC_LINKS_PER_AREA * 12 (= +192),
-        -- which is slack the engine fills in at runtime for dynamic links:
+        -- the next four blocks only when numLinks > 0; three of them carry
+        -- NUM_DYNAMIC_LINKS_PER_AREA * 12 (= +192) runtime slack:
         CNodeAddress        [numLinks + 192]  4 bytes each
         CCarPathLinkAddress [numLinks]        2 bytes each
         uint8               [numLinks + 192]  link lengths
         CPathIntersectionInfo [numLinks + 192] 1 byte each
 
-    That layout was verified against this install: the computed size matches
-    the on-disk size for all 64 files exactly (0 mismatches), and every node's
-    m_wNodeId equals its array index and m_wAreaId equals the file number.
-    parseArea re-asserts all of that at runtime, so a modded or truncated file
-    fails loudly here instead of producing a silently broken graph.
-
-    Everything is held in FFI typed arrays. A Lua table per node would be
-    ~68k tables for the two graphs; the arrays below total about 3.2 MB with
-    the ped graph on, 1.7 MB without, and cost the GC nothing.
+    Verified against a stock install (all 64 sizes match; every m_wNodeId is
+    its index, every m_wAreaId its file number); parseArea re-asserts it, so
+    a modded or truncated file fails loudly. Everything is in FFI typed
+    arrays: ~3.2 MB with the ped graph, 1.7 MB without, nothing for the GC.
 ]]
 
 local ffi = require('ffi')
--- MoonLoader exposes `bit` as a global; plain LuaJIT (the host test runner)
--- does not. Bind it either way.
+-- `bit` is a MoonLoader global; plain LuaJIT (the host tests) requires it.
 local bit = rawget(_G, 'bit') or require('bit')
 local cfgM = require('fastmap.gps.config')
 
-local M = { _VERSION = '0.1.0' }
+local M = { _VERSION = '0.1.1' }
 
 local band, rshift = bit.band, bit.rshift
 local floor, sqrt, abs = math.floor, math.sqrt, math.abs
 
 -- ---------------------------------------------------------------------------
--- Disk structs. Sizes are asserted at load; a mismatch means the compiler
--- padded something and every offset below it would be wrong.
+-- Disk structs, sizes asserted at load (padding would shift every offset).
 -- ---------------------------------------------------------------------------
 ffi.cdef[[
 typedef struct {
@@ -87,8 +74,8 @@ assert(ffi.sizeof('gpsDatNode')   == 28, 'gps.nodes: gpsDatNode must be 28 bytes
 assert(ffi.sizeof('gpsDatNavi')   == 14, 'gps.nodes: gpsDatNavi must be 14 bytes (CCarPathLink 0xE)')
 assert(ffi.sizeof('gpsDatLink')   == 4,  'gps.nodes: gpsDatLink must be 4 bytes (CNodeAddress 0x4)')
 
--- CPathNode::flags bit positions, transcribed from PathFind.h. MSVC packs the
--- four declared bitfield groups LSB-first into one uint32.
+-- CPathNode::flags bit positions (PathFind.h): MSVC packs the four bitfield
+-- groups LSB-first into one uint32.
 local NODE_NUMLINKS_MASK = 0x0000000F
 M.FLAG_DEAD_END      = 0x00000010 -- m_onDeadEnd
 M.FLAG_SWITCHED_OFF  = 0x00000020 -- m_isSwitchedOff
@@ -102,16 +89,14 @@ local BEHAVIOUR_SHIFT = 20        -- m_nBehaviourType, 4 bits: 1 = roadblock, 2 
 M.NUM_AREAS   = 64  -- NUM_PATH_MAP_AREAS (8 x 8)
 M.AREA_SIZE   = 750.0
 M.WORLD_MIN   = -3000.0
--- Slack the engine appends to three of the trailing blocks:
--- NUM_DYNAMIC_LINKS_PER_AREA (16) * 12.
+-- The engine's slack on three trailing blocks: NUM_DYNAMIC_LINKS_PER_AREA (16)
+-- * 12.
 local LINK_SLACK = 192
 
 function M.behaviourType(flags) return band(rshift(flags, BEHAVIOUR_SHIFT), 0xF) end
 function M.numLinks(flags) return band(flags, NODE_NUMLINKS_MASK) end
 
--- (areaId, nodeId) packed into one integer, the key the spec asks for. Area is
--- 6 bits of real range and node ids stay well under 16 bits, so this is exact
--- in a double and safe as a table key.
+-- (areaId, nodeId) as one integer: exact in a double, a safe table key.
 function M.packKey(areaId, nodeId) return areaId * 65536 + nodeId end
 function M.unpackKey(key) return floor(key / 65536), key % 65536 end
 
@@ -119,9 +104,7 @@ function M.unpackKey(key) return floor(key / 65536), key % 65536 end
 -- Locating the files
 -- ---------------------------------------------------------------------------
 
--- Path separator. MoonLoader's Lua reports '\' here on Windows and the host
--- test harness reports '/' on Linux, so building paths through this keeps one
--- code path for both. The game accepts either separator anyway.
+-- Path separator: '\' in MoonLoader on Windows, '/' in the Linux host tests.
 local SEP = package.config:sub(1, 1)
 M.SEP = SEP
 
@@ -133,8 +116,8 @@ end
 local overrideDir = nil
 function M.setPathsDir(dir) overrideDir = dir end
 
--- ASSUMPTION: getGameDirectory() returns the directory holding gta_sa.exe with
--- no trailing separator, which is what MoonLoader 0.26 does.
+-- getGameDirectory(): the directory holding gta_sa.exe, no trailing separator
+-- (MoonLoader 0.26).
 local function gameDir()
     local ok, dir = pcall(getGameDirectory)
     if ok and type(dir) == 'string' and #dir > 0 then
@@ -143,10 +126,9 @@ local function gameDir()
     return '.'
 end
 
--- Candidate directories in priority order. modloader keeps loose replacements
--- under modloader\<anything>\ and they win over data\Paths at runtime, so a
--- user with a modded path mesh gets the mesh the game will actually use.
--- Anything inside an IMG archive is not reachable from here; see M.diagnose.
+-- Candidate directories in priority order: modloader replacements
+-- (modloader\<anything>\) win over data\Paths at runtime, as in the game. IMG
+-- contents are unreachable (see M.diagnose).
 local function candidateDirs()
     local g = gameDir()
     local out, seen = {}, {}
@@ -156,8 +138,8 @@ local function candidateDirs()
 
     if overrideDir then add(overrideDir) end
 
-    -- modloader subfolders, one level deep, are scanned first. findFirstFile
-    -- with a *.* mask returns names only (no path), including "." and "..".
+    -- modloader subfolders, one level deep. findFirstFile with *.* returns
+    -- names only, "." and ".." included.
     if type(findFirstFile) == 'function' then
         pcall(function()
             local mlroot = join(g, 'modloader')
@@ -195,9 +177,7 @@ M.nodeFile = nodeFile
 function M.resolvePathsDir()
     for _, dir in ipairs(candidateDirs()) do
         if fileExists(nodeFile(dir, 0)) then
-            -- Require the full set before committing: a modloader folder with
-            -- one replacement file and no siblings would otherwise be picked
-            -- and then fail 63 times.
+            -- Only a folder with the full set counts.
             local missing = nil
             for i = 0, M.NUM_AREAS - 1 do
                 if not fileExists(nodeFile(dir, i)) then
@@ -213,9 +193,8 @@ function M.resolvePathsDir()
     return nil, 'no directory containing a complete NODES0..63.DAT set was found (looked under modloader\\*\\data\\Paths and data\\Paths)'
 end
 
--- Read a whole file into a 4-byte-aligned FFI buffer. Alignment matters: the
--- parser casts struct pointers straight into this buffer, and a Lua string's
--- data has no alignment guarantee. Allocating as uint32_t[] does.
+-- Read a whole file into a 4-byte-aligned FFI buffer (uint32_t[]): the parser
+-- casts struct pointers into it, and a Lua string has no alignment guarantee.
 local function readFileAligned(path)
     local f = io.open(path, 'rb')
     if not f then return nil, 0, 'cannot open ' .. path end
@@ -229,15 +208,11 @@ local function readFileAligned(path)
 end
 
 -- ---------------------------------------------------------------------------
--- Source fingerprint
---
--- Used to invalidate the cache when the NODES files change. Reading all 3.5 MB
--- just to hash it would cost as much as parsing, so the fingerprint mixes each
--- file's size and header counts with its first and last 512 bytes. That is
--- enough to catch any real edit (a path-node editor rewrites whole files) but
--- it is a fingerprint, not a checksum: a change confined to the middle of a
--- file that preserves every count would not be seen. Set Gps.UseCache to false
--- if you are actively editing path meshes.
+-- Source fingerprint, to invalidate the cache when the NODES files change:
+-- each file's size, header counts and first and last 512 bytes (hashing all
+-- 3.5 MB would cost as much as parsing). An edit confined to a file's middle
+-- that keeps every count would not show; set Gps.UseCache off while editing
+-- path meshes.
 -- ---------------------------------------------------------------------------
 local function fnv1a(hash, str)
     for i = 1, #str do
@@ -268,10 +243,7 @@ function M.fingerprint(dir)
         h = fnv1a(h, head)
         h = fnv1a(h, tail)
     end
-    -- bit.band hands back a SIGNED 32-bit result in LuaJIT, so half the
-    -- fingerprint space comes out negative. The cache stores it in a uint32_t,
-    -- which wraps it, and the comparison on the way back in would then never
-    -- match. Normalise to unsigned here, once, so both sides agree.
+    -- bit.band is signed; the cache stores a uint32_t. Normalised to unsigned.
     if h < 0 then h = h + 4294967296 end
     return h
 end
@@ -309,9 +281,8 @@ local function newGraph(nodeCount, linkCap, naviCount)
     }
 end
 
--- Copy the link arrays down to their real length once the fill pass knows it.
--- They are allocated at the total link-address count across all areas, which
--- over-provisions by whatever the other node type owns.
+-- Copy the link arrays down to their real length once the fill pass knows it
+-- (allocated at the total across both node types).
 local function shrinkLinks(g)
     local n = g.linkCount
     if n == 0 then n = 1 end
@@ -371,13 +342,12 @@ end
 M.readHeader = readHeader
 
 --[[
-    Build the graphs. This is a coroutine so the caller can spend a bounded
-    slice of each frame on it: it yields a progress table
-    { phase, done, total } whenever the budget for the current slice runs out.
+    Build the graphs, as a coroutine that yields { phase, done, total } when
+    the current slice's budget runs out.
 
     opts = { dir, pedGraph, budgetMs, onLog }
 
-    Returns (via the final yield's return value) a table:
+    Returns (the final yield's return value)
         { veh = graph, ped = graph|nil, dir = ..., fingerprint = ..., stats = {...} }
     or (nil, err).
 ]]
@@ -417,9 +387,8 @@ function M.createBuilder(opts)
         local veh = newGraph(totalVeh, totalLinks, totalNavi)
         local ped = opts.pedGraph and newGraph(totalPed, totalLinks, 0) or nil
 
-        -- Global index bases. Vehicle nodes occupy local indices [0, numVeh)
-        -- of an area and ped nodes [numVeh, numNodes), which is the split
-        -- CPathFind::GetPathNodesInArea uses.
+        -- Global index bases: vehicle nodes are an area's [0, numVeh), ped
+        -- nodes [numVeh, numNodes) (CPathFind::GetPathNodesInArea's split).
         local vehBase, pedBase, naviBase = {}, {}, {}
         do
             local v, p, n = 0, 0, 0
@@ -438,30 +407,11 @@ function M.createBuilder(opts)
         -- ---- pass 2: fill ----------------------------------------------
         local dropped = { crossType = 0, badArea = 0, badNavi = 0 }
 
-        -- Node records are needed twice (once to place positions, once to
-        -- resolve link targets), so positions go in first for every area and
-        -- links are resolved in a second sweep. Both sweeps re-read the file;
-        -- the OS page cache makes the second read effectively free and it
-        -- keeps peak memory to one file.
-        --[[
-            `held` is not decoration. readFileAligned hands back a uint8_t*
-            cast INTO a uint32_t array, and an ffi.cast pointer owns nothing -
-            it does not keep the array it points at alive. The only reference
-            is whatever the caller keeps.
-
-            A plain local does not do that job: LuaJIT is free to collect a
-            value whose local slot is never read again, and `anchor = nil`
-            after the call is a write, not a read, so it creates no use. The
-            allocation could therefore be collected while `fn` was still
-            dereferencing `base` - a use-after-free in the middle of parsing
-            3.5 MB of node data, which is the sort of thing that shows up much
-            later as an access violation inside the Lua allocator rather than
-            here.
-
-            Assigning to an upvalue is a genuine reachability edge from the
-            running closure, so the buffer cannot go anywhere until the next
-            iteration replaces it.
-        ]]
+        -- Positions go in for every area first, links in a second sweep (each
+        -- re-reads the file; one file in memory at a time).
+        -- `held` keeps the buffer alive: readFileAligned returns a pointer CAST
+        -- into the array, which owns nothing, and LuaJIT may collect a local
+        -- that is never read again. An upvalue assignment is a real reference.
         local held
         local function forEachArea(phase, fn)
             for i = 0, M.NUM_AREAS - 1 do
@@ -529,8 +479,7 @@ function M.createBuilder(opts)
         end)
         if err then return nil, err end
 
-        -- Sweep B: links. CSR offsets are written as we go, so node order
-        -- inside a graph must match sweep A exactly (it does: same loop shape).
+        -- Sweep B: links. CSR offsets are written in sweep A's node order.
         local function fillLinks(g, isPed)
             local cursor = 0
             g.linkOff[0] = 0
@@ -620,10 +569,8 @@ function M.createBuilder(opts)
             shrinkLinks(ped)
         end
 
-        -- Validate what we just built, not only what we load. If the parser
-        -- ever produces an out-of-range index it must be caught here, before
-        -- anything indexes an array with it, and before it is written to a
-        -- cache that would reproduce the fault on every future launch.
+        -- Validate what was built: an out-of-range index must be caught before
+        -- anything indexes with it, and before the cache would keep it.
         local verr = M.validateGraph(veh)
         if verr then return nil, 'vehicle graph: ' .. verr end
         if ped then
@@ -648,15 +595,12 @@ function M.createBuilder(opts)
 end
 
 -- ---------------------------------------------------------------------------
--- Binary cache
---
--- One file, written as: a fixed header, then each graph's arrays back to back,
--- every section padded to a 4-byte boundary. Reading maps pointers straight
--- into a single aligned allocation instead of copying array by array, so a
--- cached load is one file read plus 20-odd ffi.casts.
+-- Binary cache: a fixed header, then each graph's arrays back to back, every
+-- section padded to 4 bytes. Loading is one read into one aligned allocation
+-- and 20-odd ffi.casts.
 -- ---------------------------------------------------------------------------
 
--- Section descriptor list, walked identically by the writer and the reader.
+-- Section descriptors, walked identically by writer and reader:
 -- { field, ctype, elementSize, countKey }
 local SECTIONS = {
     { 'px',       'float*',    4, 'count' },
@@ -688,21 +632,10 @@ local function align4(n) return n + ((4 - n % 4) % 4) end
 
 local CACHE_MAGIC = 'AGPS'
 
---[[
-    FNV-1a over the cache payload, word at a time.
-
-    This exists because the fingerprint validates the SOURCE files, not this
-    file. A cache truncated by a crash mid-write, or corrupted on disk, passed
-    the magic, version, fingerprint and section-length checks and was then
-    trusted absolutely - and its contents are used as ARRAY INDICES: astar
-    writes gScore at the index it reads out of linkTo. So bad bytes on disk
-    become out-of-bounds writes into the Lua heap, which corrupts the
-    allocator's free list and crashes later, somewhere else entirely, inside
-    lj_alloc.
-
-    Word-at-a-time keeps it to ~430k iterations for a 1.7 MB cache, a couple of
-    milliseconds, which is nothing against the load it protects.
-]]
+-- FNV-1a over the cache payload, a word at a time (~2 ms for 1.7 MB). The
+-- fingerprint validates the source files, not this file; and the cache's
+-- contents become array INDICES (astar writes gScore at linkTo values), so a
+-- truncated or corrupted cache would be out-of-bounds heap writes.
 local function payloadChecksum(words, wordCount, fromWord)
     local h = 0x811C9DC5
     for i = fromWord, wordCount - 1 do
@@ -739,8 +672,7 @@ function M.writeCache(path, built)
         head[HEAD_WORDS + (i - 1) * 3 + 2] = g.naviCount
     end
 
-    -- Build the payload in memory first so it can be checksummed, and so the
-    -- file can be written in one go.
+    -- The payload is built in memory: checksummed, written in one go.
     local parts = {}
     local pad = string.rep('\0', 4)
     for _, g in ipairs(graphs) do
@@ -758,10 +690,8 @@ function M.writeCache(path, built)
     ffi.copy(pw, payload, #payload)
     head[4] = payloadChecksum(pw, floor(#payload / 4), 0)
 
-    -- Written to a temporary file and moved into place. A crash part-way
-    -- through a direct write leaves a half cache that still passes every
-    -- header check on the next launch, which is how a single crash used to
-    -- become a permanent one.
+    -- Written to a temporary file and moved into place (a crash mid-write must
+    -- not leave a half cache that passes the header checks).
     local tmp = path .. '.tmp'
     local f, ferr = io.open(tmp, 'wb')
     if not f then return false, ferr or ('cannot write ' .. tmp) end
@@ -803,8 +733,7 @@ function M.readCache(path, expectFingerprint)
     local numGraphs = head[3]
     if numGraphs < 1 or numGraphs > 2 then return nil, 'cache graph count out of range' end
 
-    -- Checksum the payload. The fingerprint above says the NODES files are
-    -- unchanged; it says nothing about whether THIS file is intact.
+    -- The payload's checksum: is THIS file intact.
     local HEAD_WORDS = 5
     local headBytes = (HEAD_WORDS + 3 * numGraphs) * 4
     if n < headBytes then return nil, 'cache header truncated' end
@@ -815,12 +744,9 @@ function M.readCache(path, expectFingerprint)
         return nil, string.format('cache payload checksum 0x%08X, want 0x%08X - file is damaged', got, want)
     end
 
-    -- Every array below is an ffi.cast INTO `words`, and a cast pointer owns
-    -- nothing. The anchor therefore goes on each GRAPH table, not only on this
-    -- wrapper: astar holds a graph directly (st.g, and its scratch cache is
-    -- keyed on it), so a graph that outlives the wrapper - which is exactly
-    -- what happens on a rebuild, when state.graphs is dropped - would
-    -- otherwise be left pointing at freed memory.
+    -- Every array is a cast into `words`, which owns nothing: the anchor goes on
+    -- each GRAPH table, since astar holds graphs directly and they can outlive
+    -- this wrapper (a rebuild).
     local out = { fingerprint = head[2], _anchor = words }
     local off = headBytes
     for gi = 1, numGraphs do
@@ -847,20 +773,9 @@ function M.readCache(path, expectFingerprint)
     return out
 end
 
---[[
-    Structural validation of a graph, whatever produced it.
-
-    The checksum proves the bytes are the bytes that were written. This proves
-    the bytes mean something: that every index the search will follow lands
-    inside the arrays it will index. Without it a plausible-but-wrong graph
-    turns straight into out-of-bounds writes, because astar uses linkTo values
-    as indices into per-node arrays.
-
-    O(nodes + links) - about 93k comparisons for the vehicle graph, well under
-    a millisecond, and it runs once per load.
-
-    Returns nil when the graph is sound, or a description of the first fault.
-]]
+-- Structural validation of a graph, whatever produced it: every index the
+-- search follows lands inside the arrays it indexes (astar uses linkTo values
+-- as indices). O(nodes + links), once per load. -> nil, or the first fault.
 function M.validateGraph(g)
     if type(g.count) ~= 'number' or g.count < 0 or g.count > 5000000 then
         return 'node count out of range (' .. tostring(g.count) .. ')'
@@ -917,8 +832,8 @@ end
 -- Queries on a built graph
 -- ---------------------------------------------------------------------------
 
--- The area a world position falls in, mirroring CPathFind::FindXRegionForCoors
--- / FindYRegionForCoors: an 8 x 8 grid of 750-unit cells over -3000..3000.
+-- The area a world position falls in (CPathFind::FindXRegionForCoors /
+-- FindYRegionForCoors): an 8 x 8 grid of 750-unit cells over -3000..3000.
 function M.areaForCoords(x, y)
     local ax = floor((x - M.WORLD_MIN) / M.AREA_SIZE)
     local ay = floor((y - M.WORLD_MIN) / M.AREA_SIZE)
@@ -928,55 +843,34 @@ function M.areaForCoords(x, y)
 end
 
 --[[
-    Nearest node to a world position, restricted to the areas that can hold a
-    node within maxDist. Stands in for CPathFind::FindNodeClosestToCoors, minus
-    the bBoatsOnly / low-traffic filters (which need live CCarCtrl state).
+    Nearest node to a world position, within the areas that can hold one
+    within maxDist (CPathFind::FindNodeClosestToCoors without the
+    bBoatsOnly/low-traffic filters). excludeWater keeps a car off the boat
+    lanes when a land node exists. zMode:
 
-    excludeWater keeps a car route off the boat lanes when a land node exists.
-
-    zMode decides how the height axis is treated, and it matters far more than
-    it looks:
-
-      'deck'  - the caller's z is a real, trusted height. Only nodes within
-                zTolerance of it are considered; if none exist the search falls
-                back to the whole radius with the height difference weighted by
-                Z_FALLBACK_WEIGHT.
-      'flat'  - the caller's z is meaningless (a map click, a zone centroid).
-                Height is ignored entirely.
-      nil     - plain 3D distance. Kept for callers that genuinely want it.
-
-    Why 'deck' exists: San Andreas stacks roads. Standing on the street in
-    Idlewood at (1610, -1700, 13), the nearest node in plain 3D is the ELEVATED
-    FREEWAY deck 14 units overhead - so a route started there began on a
-    motorway with no ramp anywhere near, which is exactly the "it is trying to
-    route me up a road I cannot drive up" failure. The same happens in reverse
-    over the sunken roads north of Idlewood, which sit around z 2 under a street
-    at z 12. Gating on height first removes the whole class.
-
-    Why 'flat' exists: a map waypoint carries whatever z the click produced,
-    routinely 0, and a POI is a zone centroid with no height at all. Feeding
-    that into a 3D distance does not ignore height, it actively biases the
-    result towards whichever nearby road happens to sit lowest - the sunken
-    roads above, for instance. Ignoring the axis is correct there; pretending
-    z = 0 is a position is not.
+      'deck'  - z is a real height: only nodes within zTolerance count; with
+                none, the whole radius with height weighted by
+                Z_FALLBACK_WEIGHT. San Andreas stacks roads (under the
+                Idlewood freeway the nearest node in 3D is the deck 14 units
+                up).
+      'flat'  - z means nothing (a map click, a zone centroid): height is
+                ignored rather than biasing towards the lowest road.
+      nil     - plain 3D distance.
 
     Returns index, distance (2D under 'flat'), or -1.
 ]]
 local Z_FALLBACK_WEIGHT = 4.0
 
 --[[
-    Optional direction bias, mirroring CPathFind::FindNodeClosestToCoorsFavour
-    Direction (0x44FCE0). Retail scores a candidate as
+    Optional direction bias, as CPathFind::FindNodeClosestToCoorsFavourDirection
+    (0x44FCE0), which scores
 
         |dx| + |dy| + 3*|dz| - (dir . normalize(toNode) - 1) * 20
 
-    i.e. a Manhattan distance with a 3x height weight, plus up to 40 units of
-    handicap for a node that is behind you. The direction term is reproduced
-    exactly; the distance term stays Euclidean and keeps the height GATE from
-    findClosestNode, because that gate is what stops a snap crossing between
-    stacked roads and retail's soft 3x weight does not.
-
-    dirX/dirY must already be a unit vector. nil disables the whole term.
+    The direction term is exact (up to 40 units for a node behind you); the
+    distance stays Euclidean with findClosestNode's height gate (retail's
+    soft 3x weight lets a snap cross stacked roads). dirX/dirY: a unit vector;
+    nil disables it.
 ]]
 function M.findClosestNode(g, x, y, z, maxDist, excludeWater, zMode, zTolerance, dirX, dirY, dirWeight)
     if not g or g.count == 0 then return -1, 0 end
@@ -1002,12 +896,12 @@ function M.findClosestNode(g, x, y, z, maxDist, excludeWater, zMode, zTolerance,
     end
     dirWeight = dirWeight or 20.0
 
-    -- pass 0 = height-gated (2D within tolerance), pass 1 = weighted fallback.
-    -- 'flat' and nil only ever run the single pass that suits them.
+    -- Pass 0 is height-gated (2D within tolerance), pass 1 the weighted
+    -- fallback; 'flat' and nil run their single pass.
     local firstPass = (zMode == 'deck') and 0 or 1
     for pass = firstPass, 1 do
-        -- With a direction the score is a linear distance plus a handicap, so
-        -- the cutoff is maxDist plus the worst the handicap can be.
+        -- With a direction the score is linear plus a handicap: the cutoff is
+        -- maxDist plus the worst handicap.
         local best, bestD2 = -1, dirX and (maxDist + 2 * dirWeight) or (maxDist * maxDist)
         for ay = ay0, ay1 do
             for ax = ax0, ax1 do
@@ -1033,8 +927,7 @@ function M.findClosestNode(g, x, y, z, maxDist, excludeWater, zMode, zTolerance,
                             local dy = py[i] - y
                             local d2 = dx * dx + dy * dy + dz * dz
                             if dirX then
-                                -- Scored linearly so the direction handicap,
-                                -- which is in world units, is commensurate.
+                                -- Linear, so the world-unit handicap compares.
                                 local d = sqrt(d2)
                                 local flat = sqrt(dx * dx + dy * dy)
                                 local score = d
@@ -1058,29 +951,18 @@ function M.findClosestNode(g, x, y, z, maxDist, excludeWater, zMode, zTolerance,
         end
     end
 
-    -- Nothing on land nearby: retry including water nodes rather than fail, so
-    -- a dock or a jetty still snaps to something.
+    -- Nothing on land: retry with water nodes (a dock, a jetty).
     if excludeWater then
         return M.findClosestNode(g, x, y, z, maxDist, false, zMode, zTolerance, dirX, dirY, dirWeight)
     end
     return -1, 0
 end
 
---[[
-    The K best candidates, same scoring as findClosestNode.
-
-    A divided road is two separate node chains about 19 units apart (measured:
-    median 19, p10 13, p90 32 on the highways). Snapping a destination to the
-    single nearest node therefore lands on whichever carriageway happens to be
-    closer, which is a coin toss - and when it lands on the far one the route
-    has to drive past and loop back to reach it. Measured over 120 routes,
-    committing to the nearest node made 44 of them longer than choosing the
-    best of the six nearest, by up to 2,181 units.
-
-    So the caller hands the whole shortlist to the search and lets it decide
-    which one is actually cheap to reach. Returns an array of node indices,
-    nearest first, and their distances.
-]]
+-- The K best candidates, scored as findClosestNode. A divided road is two node
+-- chains ~19 units apart, so the single nearest node picks a carriageway by
+-- chance; the search gets the shortlist and picks the cheap one (over 120
+-- routes, the nearest alone was longer in 44, by up to 2,181 units). -> node
+-- indices nearest first, and their distances.
 function M.findClosestNodes(g, x, y, z, maxDist, excludeWater, zMode, zTolerance,
                             dirX, dirY, dirWeight, k)
     k = k or 6
@@ -1093,9 +975,7 @@ function M.findClosestNodes(g, x, y, z, maxDist, excludeWater, zMode, zTolerance
     out[1] = first
     dist[1] = sqrt((g.px[first] - x) ^ 2 + (g.py[first] - y) ^ 2)
 
-    -- The rest by plain proximity within the same height band as the first
-    -- pick, so the shortlist stays on one level rather than reaching for the
-    -- deck above.
+    -- The rest by proximity within the first pick's height band (one level).
     local baseZ = g.pz[first]
     local zTol = zTolerance or 7.0
     local px, py, pz, flags, areaBase = g.px, g.py, g.pz, g.flags, g.areaBase

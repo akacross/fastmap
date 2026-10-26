@@ -1,29 +1,24 @@
 --[[
-    fastmap.radar - the game's own radar state, read so the mini map shows,
-    hides and scales exactly when GTA:SA's radar would.
+    fastmap.radar - the game's own radar state, so the mini map shows, hides
+    and scales exactly when GTA:SA's radar would. Every condition is a port
+    from gta-reversed (CHud::Draw, CHud::DrawRadar, CRadar::DrawMap) and every
+    address from its StaticRef declarations or header offsets; the table is
+    docs/RADAR_PARITY.md (keep the two in step).
 
-    Everything here is a port of a condition in gta-reversed (CHud::Draw,
-    CHud::DrawRadar, CRadar::DrawMap), and every address comes from its
-    StaticRef declarations or a struct offset counted from its headers. The
-    full table - condition, source line, address, how each offset was
-    anchored - is docs/RADAR_PARITY.md in the fastmap repo. Keep the two in
-    step.
-
-    Four jobs:
       hiddenReason / flashOff / alpha / blipsOnly / mapDrawn
                         whether and how the radar is drawn this frame
       range             CRadar::m_radarRange, recomputed from live state
       hideGameRadar     keeping the game's own radar off while ours is up
       easeZoom          the smoothed zoom-preset multiplier
 
-    moondev maps the game's address range zero-filled, so every flag reads 0
-    there: visible, "map and blips", not faded, not flashing.
+    moondev's game range is zero-filled: visible, "map and blips", not faded,
+    not flashing.
 ]]
 
 local ffi = require('ffi')
 local bit = require('bit')
 
-local M = { _VERSION = '0.1.0' }
+local M = { _VERSION = '0.1.1' }
 
 -- ---------------------------------------------------------------------------
 -- Addresses (docs/RADAR_PARITY.md)
@@ -59,23 +54,15 @@ local MODE_PLAYBACK = 1
 -- Hiding the game's radar
 -- ---------------------------------------------------------------------------
 --[[
-    Not displayRadar. Opcode 0581 writes CHud::bScriptDontDisplayRadar, which
-    is the flag hiddenReason has to READ: SA-MP hides the radar through it (its
-    toggle writes 0xBAA3FB and m_bHudOn together), and so does any script.
-    Owning it meant a server hiding the radar never reached the mini map, and
-    handing the radar back on unload could un-hide it underneath SA-MP.
-
-    So CHud::DrawRadar (0x58A330, Hud.cpp:47) gets a `ret` for as long as the
-    mini map stands in for it. CHud::Draw still runs every branch, which is what
-    keeps bDrawingVitalStats live. samp.dll does not hook DrawRadar; it swaps
-    the CALL in CHud::Draw for a wrapper that saves and restores its widescreen
-    radar scale around `mov edx, 0x58A330; call edx`, and that is harmless when
-    the callee returns at once.
-
-    The saved byte is written back only while the patch is still ours - still
-    `ret` - so a hook installed over it in the meantime is never torn in half.
-    If the patch cannot be made, displayRadar is the fallback, and then the
-    script flag is ours again and hiddenReason must not read it.
+    Not displayRadar: opcode 0581 writes CHud::bScriptDontDisplayRadar, which
+    hiddenReason must READ (SA-MP and scripts hide the radar through it). So
+    CHud::DrawRadar (0x58A330, Hud.cpp:47) gets a `ret` while the mini map
+    stands in; CHud::Draw still runs every branch (bDrawingVitalStats stays
+    live). samp.dll swaps the CALL in CHud::Draw for a wrapper around
+    `mov edx, 0x58A330; call edx`, harmless when the callee returns at once.
+    The saved byte goes back only while the patch is still `ret` (never tear
+    a later hook). If patching fails, displayRadar is the fallback, and then
+    hiddenReason must not read the script flag.
 ]]
 local DRAW_RADAR = 0x58A330
 local RET = 0xC3
@@ -104,8 +91,7 @@ function M.hideGameRadar(hide)
         if m then
             local ok, cur = pcall(m.getuint8, DRAW_RADAR)
             if ok and cur == RET then
-                -- Already stubbed by someone else: the radar is off and there
-                -- is nothing of ours to undo later.
+                -- Already stubbed by someone else: nothing of ours to undo.
                 hideState = 'foreign'
                 log.warn("CHud::DrawRadar was already patched by another mod; leaving it as it is")
                 return
@@ -143,17 +129,16 @@ function M.hiddenReason()
     if pFadeAlpha[0] >= 255 then return 'fade' end
     if pReplayMode[0] == MODE_PLAYBACK then return 'replay' end
     if pTakePhoto[0] ~= 0 then return 'photo' end
-    -- Frame 0 never has a world, and it is what both words read before the
-    -- game (or moondev's zero-filled mapping) has written either.
+    -- Frame 0 never has a world (and both words read 0 before the game, or
+    -- moondev, writes them).
     local frame = pFrameCounter[0]
     if frame ~= 0 and pCineyCamFrame[0] == frame then return 'cinematic' end
     if hideState ~= 'flag' then
         if pScriptNoRadar[0] ~= 0 then return 'script' end
     end
     if pWideScreen[0] ~= 0 then return 'widescreen' end
-    -- Written by CHud::Draw every frame it reaches the radar branch, which it
-    -- has whenever the tests above passed. Stale only in the 0581 fallback,
-    -- where the branch is skipped because of us.
+    -- Written by CHud::Draw each frame it reaches the radar branch; stale only in
+    -- the 0581 fallback, where we skip that branch.
     if hideState ~= 'flag' and pDrawingVital[0] ~= 0 then return 'vitalstats' end
     local door = pExitEnterState[0]
     if door == 1 or door == 2 then return 'door' end
@@ -203,8 +188,8 @@ end
 -- ---------------------------------------------------------------------------
 -- Radar range - the m_radarRange half of CRadar::DrawMap
 -- ---------------------------------------------------------------------------
--- Not read from 0xBA8314: DrawMap is its only writer, and DrawMap never runs
--- while the game radar is hidden (RADAR_MEMORY.md has the whole story).
+-- Not read from 0xBA8314: DrawMap is its only writer, and it never runs while
+-- the game radar is hidden (RADAR_MEMORY.md).
 M.RADAR_MIN_RANGE = 180.0
 M.RADAR_MAX_RANGE = 350.0
 local RADAR_MIN_SPEED, RADAR_MAX_SPEED = 0.3, 0.9
@@ -222,10 +207,9 @@ function M.playerVehicle()
     return car
 end
 
--- FindPlayerSpeed reads CPhysical::m_vecMoveSpeed of the player's vehicle.
--- CEntity is 0x38 and CPhysical prepends m_nLastCollisionTime (0x38) plus its
--- flags word (0x3C), so the vector starts at 0x40. Per-frame velocity, the
--- unit RADAR_MIN_SPEED and RADAR_MAX_SPEED are in.
+-- FindPlayerSpeed reads CPhysical::m_vecMoveSpeed: CEntity is 0x38, CPhysical
+-- adds m_nLastCollisionTime (0x38) and a flags word (0x3C), so the vector is
+-- at 0x40. Per-frame velocity (RADAR_MIN_SPEED / RADAR_MAX_SPEED's unit).
 local function vehicleMoveSpeed(car)
     local ptr = getCarPointer(car)
     if ptr == nil or ptr == 0 then
@@ -236,7 +220,7 @@ local function vehicleMoveSpeed(car)
 end
 
 --- World radius of the radar circle. Not ported: the remote-controlled-player
---- branch (SA-MP drives RC vehicles directly, not in remote mode).
+--- branch (SA-MP drives RC vehicles directly).
 function M.range()
     local car = M.playerVehicle()
     if car == nil then
@@ -246,8 +230,8 @@ function M.range()
 
     local model = getCarModel(car)
     if isThisModelAPlane(model) and model ~= M.MODEL_VORTEX then
-        -- Yes, altitude, not speed - the original names it speedZ and divides
-        -- the plane's z by 200, so the radar zooms out as you climb.
+        -- Altitude, not speed: the original's speedZ divides the plane's z by
+        -- 200, so the radar zooms out as you climb.
         local _, _, z = getCarCoordinates(car)
         local speedZ = z / 200.0
         if speedZ < RADAR_MIN_SPEED then
@@ -270,21 +254,10 @@ end
 -- ---------------------------------------------------------------------------
 -- Zoom presets
 -- ---------------------------------------------------------------------------
---[[
-    A preset is a MULTIPLIER on the range above, never a replacement for it.
-
-    An override would pin the mini map to one radius and throw away the one
-    thing the original radar does with its scale - pull out as you speed up and
-    as a plane climbs. A multiplier keeps that and scales it: at 1.0 the mini
-    map is the game's radar exactly, and "far" still breathes with your speed,
-    just further out. It also keeps the short-range test honest, since that
-    compares against the radius actually on screen.
-
-    The eased value moves in LOG space, so a step from 0.6 to 1.0 takes as long
-    as 1.0 to 1.67 - each press reads as the same amount of zoom, however far
-    apart the presets are. ZOOM_TAU is the time constant: ~95% there in three
-    of them, about the half second GTA V takes.
-]]
+-- A preset MULTIPLIES the range (1.0 is the game's radar), so the mini map still
+-- pulls out with speed and altitude, and the short-range test compares against
+-- the radius on screen. The ease runs in LOG space (each step reads as the same
+-- zoom); ZOOM_TAU puts it ~95% there in three, about GTA V's half second.
 local ZOOM_TAU = 0.12
 local zoomLog     -- log of the eased multiplier; nil until the first frame
 

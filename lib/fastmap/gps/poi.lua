@@ -1,30 +1,21 @@
 --[[
-    autobind.gps.poi - the named-destination table and the fuzzy resolver.
+    fastmap.gps.poi - the named-destination table and the fuzzy resolver.
+    One list from:
 
-    Three sources feed one list:
+    1. the 169 zone boxes of data/info.zon, as centroids (the game's own
+       coordinates; info.zon stores GXT keys, not names);
+    2. each key's display name, asked of the game at the centroid
+       (getSubZoneName / getZoneName) - in the client's own language;
+    3. an alias table for shorthand players type, and landmarks that are not
+       zones.
 
-    1. The 169 zone boxes from data/info.zon, reduced to their centroids. Those
-       coordinates are exact - they come out of the game's own zone file rather
-       than being typed from memory - but info.zon stores GXT keys, not names.
-    2. The display name for each of those keys, resolved at runtime by asking
-       the game (getSubZoneName / getZoneName at the centroid). That is what
-       makes this work on a non-English client without shipping a translation:
-       the names come back in whatever language the installed GXT is in, and
-       they are the same strings the server and the HUD use.
-    3. A curated alias table for the shorthand players actually type, plus a
-       handful of landmarks that are not zones.
-
-    The merged list is written to config/autobind/gps_poi.json on first run, so
-    it is editable, and re-read on later launches. Deleting the file rebuilds
-    it from the built-ins.
-
-    Matching is case- and diacritic-insensitive: fold() strips both Latin-1 and
-    the Latin Extended-A letters used across central/southern Europe (c-caron,
-    c-acute, s-caron, z-caron, d-stroke and friends), in UTF-8 and in the
-    single-byte Windows codepages, before anything is compared.
+    Written to config/fastmap/gps_poi.json on first run (editable; delete it
+    to rebuild). Matching is case- and diacritic-insensitive: fold() strips
+    Latin-1 and Latin Extended-A, in UTF-8 and the single-byte Windows
+    codepages.
 ]]
 
-local M = { _VERSION = '0.1.0' }
+local M = { _VERSION = '0.1.1' }
 
 local floor, max, min = math.floor, math.max, math.min
 
@@ -32,12 +23,8 @@ local floor, max, min = math.floor, math.max, math.min
 -- Built-in data
 -- ---------------------------------------------------------------------------
 
---[[
-    Zone GXT key, then the centroid of every box that carries that key, taken
-    straight from data/info.zon. Flat triples to keep the table small; z is not
-    stored because destinations snap to the nearest road node in 2D anyway (a
-    zone centroid can sit 100 units above or below the road that serves it).
-]]
+-- Zone GXT key, then the centroid of every box with that key (data/info.zon).
+-- Flat triples; no z (destinations snap to a road in 2D).
 local ZONES = {
     'ALDEA',-1325,2557, 'ANGPI',-2145,-2398, 'ARCO',-747,2397, 'BACKO',-744,-2249,
     'BARRA',-823,1517, 'BATTP',-2637,1379, 'BAYV',-2868,899, 'BEACO',-359,-1027,
@@ -83,23 +70,15 @@ local ZONES = {
     'YELLOW',1435,2644
 }
 
---[[
-    Shorthand players type, keyed by the zone key above. These are ALIASES, not
-    names: the display name always comes from the game's GXT, so a Spanish or
-    Russian client shows its own names and these still match.
-
-    Only keys whose English name is unambiguous are listed. Everything else
-    relies on the harvested name, which is the authoritative one anyway.
-]]
+-- Shorthand, keyed by zone: aliases, not names (the display name is the GXT's,
+-- so other languages still match). Only unambiguous English names are listed.
 local ZONE_ALIASES = {
     LAIR   = { 'los santos international', 'ls airport', 'lsia', 'lsairport' },
     SFAIR  = { 'easter bay airport', 'sf airport', 'sfairport' },
     VAIR   = { 'las venturas airport', 'lv airport', 'lvairport' },
     ABAND  = { 'abandoned airstrip' },
-    -- Deliberately NOT 'grove street' / 'grove': those belong to the Grove
-    -- Street landmark below. An alias shared between a zone and a landmark
-    -- makes both score 1.0 on an exact match, which makes the query
-    -- permanently ambiguous and unresolvable.
+    -- Not 'grove street' / 'grove': those are the Grove Street landmark's (a
+    -- shared alias would make both score 1.0 and the query never resolve).
     GAN    = { 'ganton' },
     UNITY  = { 'unity station', 'unity' },
     PER1   = { 'pershing square', 'pershing', 'city hall', 'lspd' },
@@ -173,13 +152,8 @@ local ZONE_ALIASES = {
     LVA    = { 'las venturas', 'lv' }
 }
 
---[[
-    Landmarks that are not zones. These coordinates are hand-entered and are
-    approximate - they are landmark centres, not surveyed points. That is fine
-    for a destination: the router snaps whatever it is given to the nearest
-    road node inside Gps.SnapRadius, so being 50 units out changes nothing.
-    Edit gps_poi.json to correct any of them.
-]]
+-- Landmarks that are not zones, at approximate centres: the router snaps them to
+-- the nearest road within Gps.SnapRadius. Correct them in gps_poi.json.
 local LANDMARKS = {
     { name = 'Grove Street', x = 2495, y = -1687, category = 'landmark',
       aliases = { 'grove', 'cj house', 'johnson house' } },
@@ -210,9 +184,8 @@ local LANDMARKS = {
 -- Folding
 -- ---------------------------------------------------------------------------
 
--- UTF-8 two-byte sequences, Latin-1 Supplement and Latin Extended-A. Covers
--- the letters that actually appear in place names across Europe; anything not
--- listed falls through to the single-byte table below and then to a space.
+-- UTF-8 two-byte sequences (Latin-1 Supplement, Latin Extended-A); anything else
+-- falls through to the single-byte table, then a space.
 local UTF8_FOLD = {
     ['\195\128']='a',['\195\129']='a',['\195\130']='a',['\195\131']='a',['\195\132']='a',['\195\133']='a',
     ['\195\135']='c',['\195\136']='e',['\195\137']='e',['\195\138']='e',['\195\139']='e',
@@ -239,9 +212,8 @@ local UTF8_FOLD = {
     ['\197\185']='z',['\197\186']='z',['\197\187']='z',['\197\188']='z'
 }
 
--- Single-byte fallback, for strings that came out of the game in a Windows
--- codepage rather than UTF-8. Windows-1252 and 1250 disagree above 0x7F, so
--- this maps the bytes the two share plus the 1250 slavic letters.
+-- Single-byte fallback for game strings in a Windows codepage: the bytes 1252 and
+-- 1250 share, plus the 1250 slavic letters.
 local BYTE_FOLD = {}
 do
     local function put(list, to)
@@ -260,10 +232,8 @@ do
     put({142,158,143,159,175,191}, 'z')
 end
 
---[[
-    Fold a string to its comparison form: lowercase ASCII letters and digits,
-    single-spaced, no punctuation, no diacritics.
-]]
+-- Fold to the comparison form: lowercase ASCII letters and digits,
+-- single-spaced, no punctuation, no diacritics.
 function M.fold(s)
     if type(s) ~= 'string' then return '' end
     -- UTF-8 sequences first: they are two bytes and must not be split.
@@ -290,8 +260,7 @@ end
 -- Scoring
 -- ---------------------------------------------------------------------------
 
--- Levenshtein with a rolling row. Both inputs are folded names, so a couple of
--- dozen characters at most.
+-- Levenshtein with a rolling row (folded names: a few dozen characters).
 local function levenshtein(a, b)
     local la, lb = #a, #b
     if la == 0 then return lb end
@@ -321,13 +290,8 @@ local function acronym(folded)
     return table.concat(out)
 end
 
---[[
-    Similarity of a folded query against a folded candidate, 0..1.
-
-    The bands are deliberately separated so a prefix always beats a substring,
-    and a substring always beats a typo-corrected match. That is what makes
-    "los" resolve to Los Santos rather than to Ocean Flats via edit distance.
-]]
+-- Similarity of a folded query to a folded candidate, 0..1. A prefix always beats
+-- a substring, which beats a typo match ("los" is Los Santos, not Ocean Flats).
 function M.score(q, cand)
     if q == '' or cand == '' then return 0 end
     if q == cand then return 1.0 end
@@ -393,10 +357,8 @@ function M.count() return #entries end
 function M.all() return entries end
 function M.byKey(k) return byKey[k] end
 
---[[
-    Seed from the built-ins. Display names start as the GXT key; call
-    M.applyZoneNames once the game can resolve them.
-]]
+-- Seed from the built-ins; display names start as the GXT key until
+-- M.applyZoneNames.
 function M.seedBuiltins()
     M.clear()
     for i = 1, #ZONES, 3 do
@@ -421,13 +383,8 @@ function M.seedBuiltins()
     return #entries
 end
 
---[[
-    Ask the game for the display name of every zone key and adopt it, keeping
-    the key as an alias. `nameFn(x, y)` must return a string or nil - init
-    passes a wrapper around getSubZoneName / getZoneName.
-
-    Returns how many names it managed to resolve.
-]]
+-- Adopt the game's display name for every zone key (the key stays an alias).
+-- `nameFn(x, y)` returns a string or nil. -> how many resolved.
 function M.applyZoneNames(nameFn)
     local n = 0
     for _, e in ipairs(entries) do
@@ -444,13 +401,8 @@ function M.applyZoneNames(nameFn)
     return n
 end
 
---[[
-    resolve(query, opts) -> best, matches
-
-    `best` is the single entry to use when the match is decisive, else nil.
-    `matches` is the ranked shortlist (always returned, so the caller can show
-    a disambiguation list). opts = { threshold, margin, maxResults }.
-]]
+-- resolve(query, opts) -> best, matches. `best` when decisive, else nil;
+-- `matches` is always the ranked shortlist. opts = { threshold, margin, maxResults }.
 function M.resolve(query, opts)
     opts = opts or {}
     local threshold = opts.threshold or 0.42

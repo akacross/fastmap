@@ -1,18 +1,10 @@
 --[[
-    fastmap.settings - the Full Map, Mini Map and GPS settings tabs.
-
-    Carried over from autobind's ui/menus.lua renderFastMapSettings /
-    renderGpsSettings with the same controls and tooltips. The map half is two
-    renderers now, one per map, since the two share no settings.
-
-    Like driving.settings, this does not pull in autobind/ui/{style,widgets};
-    the small shared akacross.ui module supplies the colour editor.
-
-    FastMap and Gps are read as globals at call time, as they were under
-    autobind; the entry owns them.
+    fastmap.settings - the Full Map, Mini Map, Compass, Style and GPS settings
+    tabs. FastMap and Gps are read as globals at call time (the entry owns
+    them); akacross.ui supplies the colour editor.
 ]]
 
-local M = { _VERSION = '0.3.2', _COMPAT = '0.3.1' }  -- 0.3.2: Match Refresh Rate (both map tabs); 0.3.1: the keybind re-exports went to the entry's bind set
+local M = { _VERSION = '0.3.3', _COMPAT = '0.3.1' }
 
 local ffi = require('ffi')
 local imgui = require('akacross.mimgui')
@@ -35,14 +27,12 @@ local gpsOutlineClr     = new.float[4](0, 0, 0, 0)
 local onSizeChanged = function() end
 function M.setSizeCallback(fn) onSizeChanged = fn or function() end end
 
--- Raised when something needs the font atlas re-baked. D3D work, so the entry
--- defers it to the render thread rather than doing it inside a slider.
+-- Raised when the font atlas needs a re-bake (D3D work, deferred by the entry
+-- to the render thread).
 local onScaleChanged = function() end
 function M.setScaleCallback(fn) onScaleChanged = fn or function() end end
 
--- Lazy, exactly as autobind's menus.lua did it: this module loads before
--- fastmap.gps finishes wiring itself up, and the settings tab is not drawn
--- until long after everything is loaded.
+-- Lazy: this module loads before fastmap.gps finishes wiring itself.
 local gpsM
 local function gps()
     gpsM = gpsM or require('fastmap.gps')
@@ -50,13 +40,10 @@ local function gps()
 end
 
 -- ---------------------------------------------------------------------------
--- Keybinds
+-- Keybinds (the editor is the entry's bind set; only the map key's mode is here)
 -- ---------------------------------------------------------------------------
--- The editor and its capture are the entry's bind set (akacross.hotkeys) now;
--- only the map key's mode, drawn under its rows, lives here.
 
---- The map key's hold-vs-toggle mode. Lives here so the entry stays free of
---- imgui calls; the entry passes its FastMap config table in.
+--- The map key's hold-vs-toggle mode; the entry passes its FastMap table.
 function M.renderMapKeyMode(cfg)
     imgui.PushItemWidth(scaleM.f(200))
     imgui.ComboStr("##MapKeyMode", cfg.KeyMode, "Hold to view\0Toggle open/closed\0\0")
@@ -67,10 +54,8 @@ function M.renderMapKeyMode(cfg)
     imgui.Text("Map key mode")
 end
 
---- Applies a zoom change to the live map as well as the setting, so the slider
---- moves the map under you instead of only taking effect on the next open.
---- Marker sizes are derived as IconSizes x zoom x per-map scale, so changing
---- the zoom has to re-derive them as well as move the map.
+--- A zoom change applied to the live map as well as the setting; marker sizes
+--- (IconSizes x zoom x per-map scale) are re-derived too.
 local function applyZoom(mapName, value)
     local d = customMapData and customMapData[mapName]
     if d then
@@ -79,13 +64,8 @@ local function applyZoom(mapName, value)
     end
 end
 
---- The per-marker-type size sliders for ONE map. Both maps carry their own set
---- (FastMap.IconSizes / FastMap.MiniMapIconSizes), so this is called twice with
---- different tables and different widget ids.
----
---- Collapsed by default: six sliders is more than either section wants open
---- while you are adjusting the two knobs above them that people actually reach
---- for (icon scale and zoom).
+--- The per-marker-type size sliders for ONE map (FastMap.IconSizes /
+--- FastMap.MiniMapIconSizes). Collapsed by default.
 local function markerSizes(id, sizes)
     if not sizes then return end   -- config predates the split
     if not imgui.CollapsingHeader(("Marker sizes##%sIconSizes"):format(id)) then return end
@@ -104,15 +84,9 @@ local function markerSizes(id, sizes)
     imgui.Unindent()
 end
 
---[[
-    The mini map's zoom presets, which replace its old "Start zoom".
-
-    Its scale is the radar's now: the radius is the radar range, 180 on foot and
-    out to 350 with speed or altitude, and each preset multiplies that - 1.0 is
-    the game's own radar. The zoom key (Keybinds tab) and /fastmap zoom step
-    through the three in order. Values apply live; Save, or quitting, keeps
-    them, the same as every other slider here.
-]]
+-- The mini map's zoom presets: each multiplies the radar range (180 on foot, out
+-- to 350 with speed or altitude; 1.0 is the game's radar). The zoom key and
+-- /fastmap zoom step through them; values apply live.
 local ZOOM_PRESET_MIN, ZOOM_PRESET_MAX = 0.25, 4.0
 
 local function miniMapZoomPresets()
@@ -121,8 +95,7 @@ local function miniMapZoomPresets()
     for i = 0, 2 do
         local isActive = active[0] == i
         style.labelled(("%sZoom %d"):format(isActive and "> " or "", i + 1))
-        -- presets + i is a float* into the array: the slider edits the config
-        -- cell in place, so there is nothing to copy back.
+        -- presets + i: a float* into the config array, edited in place.
         imgui.SliderFloat(("##MiniMapZoomPreset%d"):format(i), presets + i,
             ZOOM_PRESET_MIN, ZOOM_PRESET_MAX, "%.2fx range")
         style.endLabelled()
@@ -137,18 +110,9 @@ local function miniMapZoomPresets()
     imgui.TextDisabled("The zoom key steps through these; the mini map eases between them.")
 end
 
---[[
-    One tab per map.
-
-    These were one "Fast Map" tab holding both sections, which was fine while
-    the maps shared most of their settings. They now share nothing - every knob
-    below exists twice, once per map - so a single tab was just two independent
-    forms stacked in one scroll, where the minimap's half was permanently below
-    the fold and the two "Icon scale" / "Border thickness" / "Icon padding" rows
-    read as duplicates rather than as different maps.
-]]
--- One switch for both maps, offered on both tabs: the mini map's redraw
--- rate (60) and the full map's while it sits open (30) follow the monitor.
+-- One tab per map (they share no settings).
+-- One switch for both maps, on both tabs: the mini map's redraw rate (60) and
+-- the full map's while open (30) follow the monitor.
 local function matchRefreshToggle(id)
     style.toggle('Match Refresh Rate', id, FastMap.MatchRefresh, 1)
     imgui_funcs.CustomTooltip("Redraw the mini map, and the full map while it sits open, at your monitor's refresh rate\n"
@@ -269,16 +233,9 @@ local function renderMiniMapSettings()
     markerSizes("MiniMap", FastMap.MiniMapIconSizes)
 end
 
---[[
-    The Compass and Style tabs (0.3.0): how the maps look.
-
-    Two tabs of their own rather than more rows in each map's tab, which are
-    sized not to scroll. One switch at the top of both picks the map they edit
-    - every value exists twice, once per map, like every other setting the two
-    maps share - and it is the same switch in both tabs, so moving between them
-    keeps the map you were on. Values live in the entry's Style table and are
-    saved with the rest (style.json).
-]]
+-- The Compass and Style tabs: one switch at the top of both picks the map they
+-- edit (every value exists per map), the same switch in both. Values live in
+-- the entry's Style table (style.json).
 local styleMap = new.int(0)   -- 0 the full map, 1 the mini map
 local styleClrBufs = {}       -- colour-editor scratch, one per swatch
 
@@ -296,7 +253,7 @@ local newMapStyle = nil
 function M.setStyleDefaults(fn) newMapStyle = fn end
 
 -- Every value of `src` copied into `dst` IN PLACE: the config and the renderer
--- hold these cdata, so swapping in new ones would cut both of them loose.
+-- hold these cdata.
 local function copyInto(dst, src)
     for k, v in pairs(src) do
         local d = dst[k]
@@ -358,13 +315,8 @@ local function renderCompassSettings()
     imgui.SameLine()
     uiM.editColor('##CompassLetter' .. name, clrBuf('letter'), c.Letter, "Letters", true)
 
-    --[[
-        One face for both maps: it is baked into the font atlas, and a second
-        face for the second map would be a second bake for one letter. Only a
-        family the font list vouches for is baked (see compassFontPath in the
-        entry), so a name typed past the list says so here rather than
-        silently drawing the default.
-    ]]
+    -- One face for both maps (one bake). Only a family the font list vouches
+    -- for is baked (compassFontPath), so a typed name past the list says so.
     style.labelled("Font")
     local picked = uiM.fontCombo('##CompassFont',
         Style.CompassFont ~= '' and Style.CompassFont or 'Default')
@@ -425,16 +377,12 @@ local function renderStyleSettings()
     end
 end
 
---[[
-    The GPS tab. Everything in Gps.* that a player would reasonably want to
-    reach is here; the cost weights and the search limits are exposed too,
-    because a server with a modded path mesh may well need them.
-]]
+-- The GPS tab: everything in Gps.* a player would reach, cost weights and
+-- search limits included (a modded path mesh may need them).
 local function renderGpsSettings()
     local g = gps()
 
-    -- Status line first: with no road graph nothing else in this tab matters,
-    -- and the reason it is missing is the single most useful thing to show.
+    -- The status line first: without a road graph nothing else matters.
     local err = g.failure()
     if err then
         imgui.TextColored(imgui.ImVec4(1.0, 0.45, 0.35, 1.0), "GPS disabled: " .. err)
@@ -504,13 +452,7 @@ local function renderGpsSettings()
     style.endLabelled()
     imgui_funcs.CustomTooltip("How much a route is penalised for starting behind you, in world units. A move directly backwards costs twice this.\n20 is the game's own constant for the same decision (CPathFind::FindNodeClosestToCoorsFavourDirection).")
 
-    --[[
-        The three actions the rest of this tab is configuring. They used to sit
-        at the very bottom of one thirty-one-row GPS panel, which is to say
-        below the fold of a scroll: "Rebuild Graph" is the fix for the failure
-        the status line at the top of this same tab reports, and it could not be
-        seen at the same time as the message telling you to use it.
-    ]]
+    -- The tab's three actions, beside the status line they fix.
     imgui.Separator()
     if imgui.Button("Clear Route##GpsClearBtn") then g.clear() end
     imgui.SameLine()
@@ -523,23 +465,10 @@ local function renderGpsSettings()
     imgui_funcs.CustomTooltip("Drop the cached graph and reparse the path nodes. Do this after swapping a path mesh.")
 end
 
---[[
-    Following the route, and noticing you have left it or arrived (0.2.0).
-
-    Split out of renderGpsSettings, which carried Routing, Recalculation and
-    Route Line in one tab - thirty-one control rows behind a scrollbar, when the
-    whole point of the tab bar above it is that no panel has to scroll. These
-    four sliders and three switches are one job: they decide when the route is
-    recomputed and when the trip is over. Nothing here changes how a route is
-    CHOSEN (that is Routing) or how it is DRAWN (that is Route Line).
-]]
+-- Tracking: when the route is recomputed and when the trip is over (not how a
+-- route is chosen - Routing - or drawn - Route Line).
 local function renderGpsTracking()
-    --[[
-        Snapping came over from the Routing tab with the split. It belongs
-        beside "Track every" rather than beside the cost model: all four are the
-        same question asked at different moments - which piece of road is this
-        point on? Routing decides what a road COSTS; nothing here does.
-    ]]
+    -- Snapping: which piece of road is this point on.
     style.section("Snapping")
     style.labelled("Destination choices")
     imgui.SliderInt("##GpsCands", Gps.SnapCandidates, 1, 12, "%d")
@@ -577,11 +506,8 @@ local function renderGpsTracking()
     imgui_funcs.CustomTooltip("Remove the map waypoint when you arrive, if the route came from one.\nOtherwise a stale marker sits on the map after you have already got there.")
 end
 
---[[
-    How the route is PAINTED: which surfaces it draws on, the line itself, and
-    what is thrown away to keep it cheap. Also split out of renderGpsSettings -
-    see renderGpsTracking above.
-]]
+-- Route Line: where the route is painted, the line, and what is dropped to keep
+-- it cheap.
 local function renderGpsRouteLine()
     style.section("Route Line")
     imgui.Checkbox(string.format("Mini Map %s##GpsDrawMini", Gps.DrawMiniMap[0] and "On" or "Off"), Gps.DrawMiniMap)
@@ -632,19 +558,9 @@ local function renderGpsRouteLine()
     imgui_funcs.CustomTooltip("Display units for distance. Everything internal stays in world units.")
 end
 
---[[
-    The Interface tab. Body is akacross.interface, shared with driving so the
-    two mods cannot drift apart again; everything here is the fastmap-specific
-    data it renders.
-
-    The mini map slider is deliberately the same cdata the Mini Map tab edits -
-    two views of one setting, not two settings. This tab reports the factors, so
-    it needs the control that moves them; reporting a number you could not
-    change from where you were reading it was the confusing half.
-
-    `extras` carries the HD map texture toggle: one texture backs both maps, so
-    it is a whole-mod setting rather than either map's.
-]]
+-- The Interface tab (akacross.interface). The mini map slider is the same cdata
+-- the Mini Map tab edits. `extras` carries the HD texture toggle (one texture
+-- backs both maps).
 function M.renderInterface(extras)
     ifaceM.render{
         uiScale = Settings.uiScale,
@@ -657,8 +573,7 @@ function M.renderInterface(extras)
             {
                 label = "Mini map scale", id = "MiniScale", cdata = FastMap.MiniMapScale,
                 min = 0.4, max = 3.0,
-                -- Geometry only: the mini map draws no baked font of its own, so
-                -- there is nothing to re-bake at drag-end.
+                -- Geometry only (no baked face to re-bake).
                 onChange = function() onSizeChanged() end,
                 tooltip = "Size of the mini map only. Independent of the UI scale above, because a readable menu and a readable map are rarely the same size.",
             },
