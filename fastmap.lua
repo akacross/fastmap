@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: GPL-3.0-or-later
 script_name("fastmap")
 script_description("Full-screen world map, minimap and a path-node GPS router.")
-script_version("0.2.8")
+script_version("0.2.9")
 script_authors("akacross")
 script_url("https://gitlab.com/akacross/fastmap")
 

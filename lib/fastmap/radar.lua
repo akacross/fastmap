@@ -18,7 +18,7 @@
 local ffi = require('ffi')
 local bit = require('bit')
 
-local M = { _VERSION = '0.1.1' }
+local M = { _VERSION = '0.1.2' }
 
 -- ---------------------------------------------------------------------------
 -- Addresses (docs/RADAR_PARITY.md)
@@ -220,10 +220,11 @@ local function vehicleMoveSpeed(car)
 end
 
 --- World radius of the radar circle. Not ported: the remote-controlled-player
---- branch (SA-MP drives RC vehicles directly).
+--- branch (SA-MP drives RC vehicles directly). Unlike the game, a passenger
+--- gets the on-foot range: only the driver's speed or altitude pulls it out.
 function M.range()
     local car = M.playerVehicle()
-    if car == nil then
+    if car == nil or getDriverOfCar(car) ~= PLAYER_PED then
         local zoom = pRadarZoomValue[0]
         return M.RADAR_MIN_RANGE - zoom
     end

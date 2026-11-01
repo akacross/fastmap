@@ -14,7 +14,7 @@ local radarM = require('fastmap.radar')
 -- sets it up and pumps it).
 local tilesM = require('fastmap.tiles')
 
-local M = { _VERSION = '0.6.5' }
+local M = { _VERSION = '0.6.6' }
 
 -- Loaded after this module: resolved on first use.
 local captureM
@@ -173,7 +173,7 @@ local mark = {v1 = imgui.ImVec2(0, 0), v2 = imgui.ImVec2(0, 0), v3 = imgui.ImVec
               -- renderMap's rotation, read once per draw (getGameRadarOrientation)
               orientCaching = false, orient = nil,
               -- fastmapVehicles' snapshot of the empty vehicles (VEHICLE_REFRESH_MS)
-              veh = {n = 0, x = {}, y = {}, z = {}, at = -math.huge}}
+              veh = {n = 0, x = {}, y = {}, z = {}, c = {}, big = {}, at = -math.huge}}
 function mark.sv(v, x, y) v.x, v.y = x, y; return v end
 function mark.u32(r, g, b, a)
     local c = mark.c
@@ -701,8 +701,7 @@ local function drawMapZoneQuad(drawList, x1, y1, x2, y2, x3, y3, x4, y4, col)
     sp2.x, sp2.y = x2, y2
     sp3.x, sp3.y = x3, y3
     sp4.x, sp4.y = x4, y4
-    drawList:AddTriangleFilled(sp1, sp2, sp3, col)
-    drawList:AddTriangleFilled(sp1, sp3, sp4, col)
+    drawList:AddQuadFilled(sp1, sp2, sp3, sp4, col)
 end
 
 -- Pull a marker's centre inside the frame. On a rounded rect the AABB corners
@@ -1138,6 +1137,11 @@ local function fastmapGangzones(drawList, scrollX, scrollY, windowPos, name)
     if zoneOpacity <= 0 then return end
     local gangZoneData = capture().refreshGangZonePool()
     if gangZoneData then
+        -- Without fill anti-aliasing: its feathered fringe doubles up where two
+        -- zones meet, and at a rotated zone's diagonal, as faint lines. The
+        -- game's radar draws them hard-edged too.
+        local flags = drawList.Flags
+        drawList.Flags = bit.band(flags, bit.bnot(imgui.DrawListFlags.AntiAliasedFill))
         local currentTime = os.clock()
         local flashFactor = (math.sin(currentTime * math.pi * 2) + 1) / 2
 
@@ -1201,6 +1205,7 @@ local function fastmapGangzones(drawList, scrollX, scrollY, windowPos, name)
                 end
             end
         end
+        drawList.Flags = flags
     end
 end
 
@@ -1239,41 +1244,28 @@ end
 -- CHudColours::m_aColours, read live (15 CRGBA entries; indices are
 -- eHudColours).
 local hudColours = ffi.cast("CRGBA*", 0xBAB22C)
-local HUD_RED, HUD_GREEN, HUD_LIGHT_BLUE, HUD_LIGHT_GRAY = 0, 1, 3, 4
-local HUD_GOLD, HUD_DARK_GRAY, HUD_DARK_RED             = 6, 8, 9
-local HUD_DARK_GREEN, HUD_CREAM, HUD_BLUE               = 10, 11, 13
+local HUD_RED, HUD_BLUE = 0, 13
 
 local function hudRGBA(index)
     local c = hudColours[index]
     return { r = c.r, g = c.g, b = c.b, a = c.a }
 end
 
--- Port of CRadar::GetRadarTraceColour. eBlipColour is an enum for 0..8; any
--- higher value is a literal 0xRRGGBBAA a script (or SA-MP) wrote.
+-- CRadar::GetRadarTraceColour, called rather than ported: samp.dll replaces
+-- it, mapping 0..3999 through its player colour table and 1004..1006 to its
+-- vehicle and checkpoint colours. Returns 0xRRGGBBAA.
+local nativeTraceColour = ffi.cast("uint32_t (__cdecl*)(uint32_t, bool, bool)", 0x584770)
+
 local function getRadarTraceColour(colour, bright, friendly)
-    if colour == 0 or colour == 5 then                      -- RED / REDCOPY
-        return hudRGBA(bright and HUD_RED or HUD_DARK_RED)
-    elseif colour == 1 then                                 -- GREEN
-        return hudRGBA(bright and HUD_GREEN or HUD_DARK_GREEN)
-    elseif colour == 2 or colour == 6 then                  -- BLUE / BLUECOPY
-        return hudRGBA(bright and HUD_LIGHT_BLUE or HUD_BLUE)
-    elseif colour == 3 then                                 -- WHITE
-        return hudRGBA(bright and HUD_LIGHT_GRAY or HUD_DARK_GRAY)
-    elseif colour == 4 then                                 -- YELLOW
-        return hudRGBA(bright and HUD_CREAM or HUD_GOLD)
-    elseif colour == 7 then                                 -- THREAT
-        return hudRGBA(friendly and HUD_BLUE or HUD_RED)
-    elseif colour == 8 then                                 -- DESTINATION
-        return hudRGBA(HUD_CREAM)
+    if MOONDEV then   -- game code is not mapped
+        return { r = 255, g = 255, b = 255, a = 255 }
     end
-    -- Literals are packed ABGR (0xAABBGGRR) - SA-MP's byte order, as
-    -- CRGBA::ToIntABGR, not the RGBA of gta-reversed's CRGBA(uint32). A red
-    -- checkpoint stores 0x000003ED: (0xED, 0x03, 0x00), alpha 0.
+    local c = nativeTraceColour(colour, bright, friendly)
     return {
-        r = bit.band(colour, 0xFF),
-        g = bit.band(bit.rshift(colour,  8), 0xFF),
-        b = bit.band(bit.rshift(colour, 16), 0xFF),
-        a = bit.band(bit.rshift(colour, 24), 0xFF),
+        r = bit.band(bit.rshift(c, 24), 0xFF),
+        g = bit.band(bit.rshift(c, 16), 0xFF),
+        b = bit.band(bit.rshift(c,  8), 0xFF),
+        a = bit.band(c, 0xFF),
     }
 end
 
@@ -1813,22 +1805,39 @@ local function fastmapCheckpoints(drawList, scrollX, scrollY, windowPos, name)
     end
 end
 
--- Empty vehicles: the list and positions are read 10 times a second and drawn
--- every frame from that (three game calls per vehicle per frame were half the
--- minimap's time); a parked car does not move.
+-- Vehicles are SA-MP's own BLIP_CAR traces (samp.dll 0.3DL CVehicle::
+-- ProcessMarkers, 0x100B7220): an empty car (no driver, no passenger) within
+-- 200 units, 3D, of the local ped (the camera when spectating) gets colour
+-- 1004 (drawn in the Style tab's Vehicle colour); an objective car gets 1006
+-- at scale 3, whatever its range. Script BLIP_CARs without a sprite draw too,
+-- as on the game radar. Read 10 times a second and drawn every frame from that.
 local VEHICLE_REFRESH_MS = 100
+local SAMP_CAR_EMPTY = 1004
 local vehicleStyle = {}   -- per pass: what every vehicle shares
 
 local function fastmapVehicles(drawList, scrollX, scrollY, windowPos, name)
+    if radarTrace == nil then return end
     local snap = mark.veh
     local now = os.clock() * 1000
     if now - snap.at >= VEHICLE_REFRESH_MS then
         snap.at = now
-        local n, xs, ys, zs = 0, snap.x, snap.y, snap.z
-        for _, vehicle in ipairs(getAllVehicles()) do
-            if getDriverOfCar(vehicle) == -1 and doesVehicleExist(vehicle) then
-                n = n + 1
-                xs[n], ys[n], zs[n] = getCarCoordinates(vehicle)
+        local n, xs, ys, zs, cs, big = 0, snap.x, snap.y, snap.z, snap.c, snap.big
+        for i = 0, MAX_RADAR_TRACES - 1 do
+            local icon = radarTrace[i]
+            if bit.band(icon.m_Flags1, RADAR_FLAGS1.TRACKING) ~= 0 and icon.m_nBlipSprite == RADAR_SPRITE_NONE then
+                local display, blipType, appearance = radarBlipFields(icon.m_Flags2)
+                local handle = tonumber(icon.m_nEntityHandle)
+                if blipType == BLIP_CAR and blipShowsOnRadar(display) and doesVehicleExist(handle) then
+                    n = n + 1
+                    xs[n], ys[n], zs[n] = getCarCoordinates(handle)
+                    big[n] = icon.m_nBlipSize > 1
+                    if icon.m_nColour == SAMP_CAR_EMPTY then
+                        cs[n] = false
+                    else
+                        local c = getTraceStaticColour(icon, appearance)
+                        cs[n] = mark.u32(c.r / 255, c.g / 255, c.b / 255, c.a / 255)
+                    end
+                end
             end
         end
         snap.n = n
@@ -1838,15 +1847,19 @@ local function fastmapVehicles(drawList, scrollX, scrollY, windowPos, name)
     local mapData = customMapData[name]
     local v = vehicleStyle
     local size = mapData.sizes.Vehicle[0]
-    v.zoom, v.half, v.box = mapData.zoom[0], size / 2, heightBoxSide(size)
+    local bigSize = mapData.sizes.Player[0]   -- scale 3, a streamed player's
+    v.zoom = mapData.zoom[0]
     v.borderSize = mapData.borderSizes.Vehicle[0] * outlineWidth(name)
     local look = styleOf(name)
-    v.fillCol = imgui.GetColorU32Vec4(look and look.Markers.Vehicle or STYLE_VEHICLE)
+    local emptyCol = imgui.GetColorU32Vec4(look and look.Markers.Vehicle or STYLE_VEHICLE)
     v.lineCol = outlineColor(name, 1.0)
     local _, _, playerZ = getCharCoordinates(PLAYER_PED)
     v.playerZ = playerZ
-    local xs, ys, zs = snap.x, snap.y, snap.z
+    local xs, ys, zs, cs, big = snap.x, snap.y, snap.z, snap.c, snap.big
     for i = 1, snap.n do
+        local s = big[i] and bigSize or size
+        v.half, v.box = s / 2, heightBoxSide(s)
+        v.fillCol = cs[i] or emptyCol
         renderVehicle(drawList, scrollX, scrollY, windowPos, v, xs[i], ys[i], zs[i])
     end
 end

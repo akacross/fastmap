@@ -1,6 +1,15 @@
 {
     "entries": [
         {
+            "version": "0.2.9",
+            "changes": [
+                "Vehicles on the map are the ones SA-MP marks itself: empty cars within 200 units and mission cars, as on the game's own radar.",
+                "Blips use the game's own colours, so SA-MP's palette applies.",
+                "The mini map only zooms out with the driver's speed.",
+                "Gang zones draw without seams or diagonal lines between their squares."
+            ]
+        },
+        {
             "version": "0.2.8",
             "changes": [
                 "The akacross libraries it shares with the other akacross mods now update on their own, as Shared runtime in Interface > Updates: a fix to them no longer waits for a new version of this mod.",
