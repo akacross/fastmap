@@ -1,6 +1,18 @@
 {
     "entries": [
         {
+            "version": "0.2.10",
+            "changes": [
+                "The mini map costs less while you move: it redraws as each half pixel of movement passes instead of on every frame, so a slow slide across the map takes a fraction of the redraws and a fast turn still gets them all.",
+                "Standing still, the mini map redraws 20 times a second instead of at the monitor's rate, and goes back to full rate the moment anything moves.",
+                "Players the server hides cost nothing per draw.",
+                "Detail tiles load reliably: a tile being read is no longer cancelled and read again on the frames the map is held between renders.",
+                "No draw error when a lower detail pack is not usable.",
+                "The GPS route draws with mimgui, like the rest of the map.",
+                "Left and right Shift, Ctrl and Alt are separate keys: a bind set on one side no longer fires on the other."
+            ]
+        },
+        {
             "version": "0.2.9",
             "changes": [
                 "Vehicles on the map are the ones SA-MP marks itself: empty cars within 200 units and mission cars, as on the game's own radar.",

@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: GPL-3.0-or-later
 script_name("fastmap")
 script_description("Full-screen world map, minimap and a path-node GPS router.")
-script_version("0.2.9")
+script_version("0.2.10")
 script_authors("akacross")
 script_url("https://gitlab.com/akacross/fastmap")
 
@@ -61,6 +61,7 @@ local DEPENDENCIES = {
     {name = 'akacross.font_atlas',  var = 'fontAtlasM'},
     {name = 'akacross.player',      var = 'playerM'},
     {name = 'akacross.claims',    var = 'claimsM'},
+    {name = 'akacross.draw',      var = 'drawM'},       -- the GPS world ribbon (mimgui)
     {name = 'fAwesome5',          var = 'fa', required = false},
 }
 
@@ -223,6 +224,7 @@ local scaleM      = modules.scaleM
 local configM     = modules.configM
 local windowM     = modules.windowM
 local appM        = modules.appM
+local drawM       = modules.drawM
 local updaterM   = modules.updaterM
 local updateUiM  = modules.updateUiM
 local styleM      = modules.styleM
@@ -1294,10 +1296,13 @@ menu.MiniMap.draw = function() fastmapM.renderMap("MiniMap") end
 -- Redrawn 60 times a second while idle (akacross.window refresh), the host
 -- repainting in between; with Match refresh rate on, at the monitor's rate
 -- (displayHz): no judder at 144 Hz, no redraws for frames nobody sees. About
--- 0.5 ms a draw (/perf).
-local MINIMAP_HZ, FULLMAP_IDLE_HZ = 60, 30
+-- 0.25 ms a draw (/perf). It redraws as each half pixel of movement passes
+-- (fastmapM.minimapHz), and at least 20 times a second: other blips move at
+-- the network's rate.
+local MINIMAP_HZ, FULLMAP_IDLE_HZ, MINIMAP_STILL_HZ = 60, 30, 20
 menu.MiniMap.refresh = function()
-    return FastMap.MatchRefresh[0] and windowM.displayHz() or MINIMAP_HZ
+    local hz = FastMap.MatchRefresh[0] and windowM.displayHz() or MINIMAP_HZ
+    return fastmapM.minimapHz(hz, MINIMAP_STILL_HZ)
 end
 -- The full map is a menu: every frame while used, 30 times a second while it
 -- sits open (the monitor's rate with Match Refresh Rate).
@@ -1582,7 +1587,7 @@ local keyFunctions = {
 -- the map).
 function onWindowMessage(msg, wparam, lparam)
     -- An armed rebind takes the key first (Escape cancels it).
-    if bindSet:message(msg, wparam) then return end
+    if bindSet:message(msg, wparam, lparam) then return end
     -- Escape closes the focused menu instead of opening the game's pause screen.
     if windowM.escapeKey(msg, wparam, lparam) then return end
 end
@@ -1605,13 +1610,18 @@ local function bindsAllowed() return claimSet:owns('keybind.map') end
 -- ---------------------------------------------------------------------------
 -- World-space route layer
 -- ---------------------------------------------------------------------------
-function onD3DPresent()
-    if terminating then return end
-    if not claimSet:owns('gps.route') then return end
+-- Drawn by mimgui (akacross.draw). The predicate is polled from mimgui's
+-- worker thread, so it reads what this present decided.
+local worldShown = false
+local function drawWorldPass()
     local ok, err = pcall(gpsM.drawWorld)
     if not ok then
         debugMessage(("gps drawWorld error: %s"):format(tostring(err)), true, false)
     end
+end
+
+function onD3DPresent()
+    worldShown = not terminating and claimSet:owns('gps.route')
 end
 
 -- ---------------------------------------------------------------------------
@@ -1623,6 +1633,7 @@ function main()
     if not isSampfuncsLoaded() then log.error('SAMPFUNCS (with CLEO) is required - not starting') return end
     while not isSampAvailable() do wait(100) end
     release:start()   -- the post-update notice, then the startup check when turned on
+    drawM.attach(drawWorldPass, function() return worldShown end)
 
 
     -- Open the gate for what is on disk, then fetch the rest (from main: the game
@@ -1948,6 +1959,8 @@ function onScriptTerminate(scr, quitGame)
     if scr == thisScriptRef then
         -- Close the exit gate first.
         terminating = true
+        worldShown = false
+        pcall(drawM.detach)
         pcall(cmdM.release, quitGame)   -- our chat commands; none while the game quits
         -- the radar is game state, not ours: never leave it hidden
         pcall(radarM.hideGameRadar, false)

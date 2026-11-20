@@ -12,8 +12,9 @@
 
 local ffi = require('ffi')
 local imgui = require('akacross.mimgui')
+local drawM = require('akacross.draw')
 
-local M = { _VERSION = '0.1.3' }
+local M = { _VERSION = '0.1.4' }
 
 local sin, cos, sqrt, floor, min, max = math.sin, math.cos, math.sqrt, math.floor, math.min, math.max
 
@@ -249,9 +250,8 @@ local function project3D(x, y, z)
     return sx, sy
 end
 
--- renderWorldRibbon(route, cfg, px, py, pz): from onD3DPresent with the native
--- render functions (it shows with no window open; the entry's hook gates on
--- chat, pause, scoreboard). Only the next Draw3DSegments segments within
+-- renderWorldRibbon(route, cfg, px, py, pz): inside the entry's akacross.draw
+-- pass (mimgui; it shows with no window open). Only the next Draw3DSegments segments within
 -- Draw3DMaxDist.
 function M.renderWorldRibbon(route, cfg, px, py, pz, offThreshold)
     if not route or route.n < 2 or not cfg.Draw3D[0] then return end
@@ -310,7 +310,7 @@ function M.renderWorldRibbon(route, cfg, px, py, pz, offThreshold)
             -- Tapered with distance, like a painted road line.
             local w = baseWidth * (1.0 - (d / maxDist) * 0.6)
             if w < 0.8 then w = 0.8 end
-            renderDrawLine(prevX, prevY, sx, sy, w, col)
+            drawM.line(prevX, prevY, sx, sy, w, col)
         end
         prevX, prevY = sx, sy
     end

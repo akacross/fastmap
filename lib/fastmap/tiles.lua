@@ -15,14 +15,16 @@
     tile is not in yet draws the best loaded level below it.
 
     Budget: tiles are DXT1 (pack bytes = memory). BUDGET caps resident plus
-    in-flight; the least recently drawn tile not drawn last frame goes first,
-    and one undrawn for IDLE seconds goes anyway. At most INFLIGHT reads,
-    nearest the view's middle first; one texture created per pump.
+    in-flight; the least recently drawn tile the last render did not draw
+    goes first, and one undrawn for IDLE seconds goes anyway. At most
+    INFLIGHT reads, nearest the view's middle first; one texture created per
+    pump.
 
     Release only from pump() (main loop): a tile drawn this frame is in the
-    draw list until presented. Everything a pack claims is checked against
-    the file; a bad or missing pack draws the overview and is looked at again
-    every RECHECK seconds.
+    draw list until presented. Wants are the last render's: a pump with no
+    render since the one before (a held frame) keeps them, reads included.
+    Everything a pack claims is checked against the file; a bad or missing
+    pack draws the overview and is looked at again every RECHECK seconds.
 
     Packs are optional downloads; reset(key) drops a pack's tiles at the next
     pump() and re-checks it (a toggle, an install, a removal). A reset pack's
@@ -33,7 +35,7 @@
 
 local textures = require('akacross.textures')
 
-local M = { _VERSION = '0.2.2' }
+local M = { _VERSION = '0.2.4' }
 
 local GRID = 12
 -- Overview texels per cell: 4096 / 12 (build_map_assets.py's overview size).
@@ -256,7 +258,7 @@ function M.get(style, level, c, r, priority)
     for l = level - 1, 1, -1 do
         local lower = st.levels[l]
         local lr = lower.state == 'ok' and lower.recs[i]
-        local tex = lr and loaded[lr.name]
+        local tex = lr and loaded[lr.name] or nil
         if tex ~= nil then
             lr.drawn, lr.drawnAt = serial, now
             return tex, lower.uv0, lower.uv1
@@ -326,11 +328,11 @@ function M.reset(key)
     resetQueue[key] = true
 end
 
--- The least recently drawn tile that the last frame did not draw.
+-- The least recently drawn tile that the last render did not draw.
 local function leastRecent()
     local victim
     for rec in pairs(resident) do
-        if rec.drawn ~= serial and (not victim or rec.drawnAt < victim.drawnAt) then victim = rec end
+        if rec.drawn ~= renderedSerial and (not victim or rec.drawnAt < victim.drawnAt) then victim = rec end
     end
     return victim
 end
@@ -362,10 +364,10 @@ function M.pump()
 
     for rec in pairs(inflight) do
         local done = loaded[rec.name] ~= nil
-        if not done and rec.want == serial then
+        if not done and rec.want == renderedSerial then
             loader:want(rec.name, rec.prio)   -- the view moved: keep the order current
         end
-        if done or loader.failed[rec.name] or rec.want ~= serial then
+        if done or loader.failed[rec.name] or rec.want ~= renderedSerial then
             inflight[rec] = nil
             inflightCount = inflightCount - 1
             if done then
@@ -390,7 +392,7 @@ function M.pump()
     for k = #list, 1, -1 do list[k] = nil end
     for rec in pairs(wants) do
         wants[rec] = nil
-        if rec.want == serial and not resident[rec] and not inflight[rec] and not rec.failed then
+        if rec.want == renderedSerial and not resident[rec] and not inflight[rec] and not rec.failed then
             list[#list + 1] = rec
         end
     end

@@ -28,7 +28,7 @@ local poiM    = require('fastmap.gps.poi')
 local cfgM    = require('fastmap.gps.config')
 local renderM = require('fastmap.gps.render_map')
 
-local M = { _VERSION = '0.1.2' }
+local M = { _VERSION = '0.1.3' }
 
 local band = bit.band
 local sqrt, floor, max, min = math.sqrt, math.floor, math.max, math.min
@@ -742,7 +742,7 @@ function M.renderRouteLayer(drawList, scrollX, scrollY, windowPos, name)
     renderM.renderMapLayer(drawList, scrollX, scrollY, windowPos, name, r, Gps)
 end
 
--- Called from the entry's onD3DPresent, next to hud.drawElements.
+-- Called from the entry's akacross.draw pass.
 function M.drawWorld()
     if not Gps or not Gps.Enable[0] or not Gps.Draw3D[0] then return end
     local r = state.route

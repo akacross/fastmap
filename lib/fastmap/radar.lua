@@ -18,7 +18,7 @@
 local ffi = require('ffi')
 local bit = require('bit')
 
-local M = { _VERSION = '0.1.2' }
+local M = { _VERSION = '0.1.3' }
 
 -- ---------------------------------------------------------------------------
 -- Addresses (docs/RADAR_PARITY.md)
@@ -150,6 +150,11 @@ end
 --- ITEM_RADAR && EachFrames(8)`, and EachFrames(n) is `(frame & n) == 0`.
 function M.flashOff()
     return pItemToFlash[0] == ITEM_RADAR and bit.band(pFrameCounter[0], 8) == 0
+end
+
+--- The game is flashing the radar (flashOff() blanks it every other 8 frames).
+function M.flashing()
+    return pItemToFlash[0] == ITEM_RADAR
 end
 
 --- DoFade draws over the HUD, so a fading screen takes the radar with it.

@@ -14,7 +14,7 @@ local radarM = require('fastmap.radar')
 -- sets it up and pumps it).
 local tilesM = require('fastmap.tiles')
 
-local M = { _VERSION = '0.6.6' }
+local M = { _VERSION = '0.6.8' }
 
 -- Loaded after this module: resolved on first use.
 local captureM
@@ -169,11 +169,18 @@ end
 -- limit. mark.timed and mark.arrow are added further down.
 local mark = {v1 = imgui.ImVec2(0, 0), v2 = imgui.ImVec2(0, 0), v3 = imgui.ImVec2(0, 0), v4 = imgui.ImVec2(0, 0),
               c = imgui.ImVec4(0, 0, 0, 0),
-              drawn = {}, pass = 0,   -- fastmapPlayers: SA-MP id -> the pass that drew it
+              drawn = {}, pass = 0,   -- refreshPlayers: SA-MP id -> the scan that took it
+              -- fastmapPlayers' roster of the players the server shows (PLAYER_REFRESH_MS)
+              -- (marker: trace slot -> the player id it was found to mark, or false)
+              plr = {n = 0, id = {}, ped = {}, trace = {}, color = {}, marker = {}, at = -math.huge},
               -- renderMap's rotation, read once per draw (getGameRadarOrientation)
               orientCaching = false, orient = nil,
               -- fastmapVehicles' snapshot of the empty vehicles (VEHICLE_REFRESH_MS)
-              veh = {n = 0, x = {}, y = {}, z = {}, c = {}, big = {}, at = -math.huge}}
+              veh = {n = 0, x = {}, y = {}, z = {}, c = {}, big = {}, at = -math.huge},
+              -- the last pass's window name -> a shown turf flashes
+              zonesFlash = {},
+              -- what the last MiniMap draw showed (M.minimapHz)
+              still = {}}
 function mark.sv(v, x, y) v.x, v.y = x, y; return v end
 function mark.u32(r, g, b, a)
     local c = mark.c
@@ -1127,6 +1134,7 @@ end
 local function fastmapGangzones(drawList, scrollX, scrollY, windowPos, name)
     -- DrawRadarGangOverlay runs inside DrawRadarMap: not in interiors or
     -- blips-only.
+    mark.zonesFlash[name] = false
     if name == "MiniMap" and not mapDrawn then
         return
     end
@@ -1189,6 +1197,7 @@ local function fastmapGangzones(drawList, scrollX, scrollY, windowPos, name)
                     -- always did.
                     local dw = zone.dwColor
                     local alt = zone.dwAltColor or dw
+                    if alt ~= dw then mark.zonesFlash[name] = true end
                     local r0, ra = bit.band(bit.rshift(dw, 16), 0xFF), bit.band(bit.rshift(alt, 16), 0xFF)
                     local g0, ga = bit.band(bit.rshift(dw, 8), 0xFF), bit.band(bit.rshift(alt, 8), 0xFF)
                     local b0, ba = bit.band(dw, 0xFF), bit.band(alt, 0xFF)
@@ -1304,8 +1313,12 @@ local GAME_BLIP_SIZE = 1
 -- but SA-MP uses several sizes (a checkpoint was seen at 3). SA-MP stores the
 -- player id in m_nColour, so a value naming a CONNECTED player is a marker;
 -- anything else is a packed colour (a checkpoint held 1005, past MAX_PLAYERS).
-local function traceIsPlayerMarker(icon)
-    return icon.m_nBlipSize ~= GAME_BLIP_SIZE and isValidPlayerId(icon.m_nColour)
+-- With a slot, the last player scan's verdict stands while the slot still
+-- holds that id, so a hidden marker is not asked about every draw.
+local function traceIsPlayerMarker(icon, slot)
+    if icon.m_nBlipSize == GAME_BLIP_SIZE then return false end
+    if slot and mark.plr.marker[slot] == tonumber(icon.m_nColour) then return true end
+    return isValidPlayerId(icon.m_nColour)
 end
 
 -- eRadarSprite ids with a rule of their own (the enum runs 0..64).
@@ -1578,7 +1591,7 @@ local function fastmapCoordBlips(drawList, scrollX, scrollY, windowPos, name)
         local icon = radarTrace[i]
         if bit.band(icon.m_Flags1, RADAR_FLAGS1.TRACKING) ~= 0 and icon.m_nBlipSprite == RADAR_SPRITE_NONE then
             local display, blipType, appearance = radarBlipFields(icon.m_Flags2)
-            if blipShowsOnRadar(display) and blipType == BLIP_COORD and not traceIsPlayerMarker(icon) then
+            if blipShowsOnRadar(display) and blipType == BLIP_COORD and not traceIsPlayerMarker(icon, i) then
                 local colour = getTraceStaticColour(icon, appearance)
                 -- CRadar::CalculateBlipAlpha without BLIP_FADE: on the radar a
                 -- blip fades with distance in radar units, `255 - d/6*255`,
@@ -1864,21 +1877,35 @@ local function fastmapVehicles(drawList, scrollX, scrollY, windowPos, name)
     end
 end
 
-local function fastmapPlayers(drawList, scrollX, scrollY, windowPos, name)
-    -- which SA-MP ids this pass drew: a stamp, not a fresh table per frame
+-- Players are listed 10 times a second, for both maps, and only the ones the
+-- server shows: the colour's alpha is its visibility control (00 for everyone
+-- on most RP servers until it shows someone). A hidden player costs two
+-- natives per scan and nothing per draw; a shown one's position is read
+-- every draw.
+local PLAYER_REFRESH_MS = 100
+
+local function playerShown(color)
+    return showAllPlayers or bit.band(bit.rshift(color, 24), 0xFF) > 0
+end
+
+local function refreshPlayers(snap)
     local pass = mark.pass + 1
     mark.pass = pass
     local drawn = mark.drawn
-    -- Streamed players straight off the game's ped list.
+    local n, ids, peds, traces, colors = 0, snap.id, snap.ped, snap.trace, snap.color
+    -- Streamed players straight off the game's ped list; the id is SA-MP's
+    -- own, so its colour needs no connected check.
     for _, handle in pairs(getAllChars()) do
         if handle ~= PLAYER_PED then
             local result, id = sampGetPlayerIdByCharHandle(handle)
-            if result and not sampIsPlayerPaused(id) then
-                drawn[id] = pass
-                local color = safeGetPlayerColor(id)
-                if showAllPlayers or bit.band(bit.rshift(color, 24), 0xFF) > 0 then
-                    local px, py, pz = getCharCoordinates(handle)
-                    renderPlayer(drawList, scrollX, scrollY, windowPos, name, px, py, pz, color)
+            if result then
+                local color = sampGetPlayerColor(id)
+                if not playerShown(color) then
+                    drawn[id] = pass   -- hidden, and so is any trace of it
+                elseif not sampIsPlayerPaused(id) then
+                    drawn[id] = pass
+                    n = n + 1
+                    ids[n], peds[n], traces[n], colors[n] = id, handle, false, color
                 end
             end
         end
@@ -1886,23 +1913,55 @@ local function fastmapPlayers(drawList, scrollX, scrollY, windowPos, name)
 
     -- Off-stream players from CRadar::ms_RadarTrace: SA-MP parks a BLIP_COORD
     -- on each, with the player id in m_nColour; m_nBlipSize marks it as
-    -- SA-MP's (the game's are size 1). Visibility is the colour alpha, in
-    -- renderPlayer, as for streamed players.
-    if radarTrace == nil then
-        return
+    -- SA-MP's (the game's are size 1).
+    if radarTrace ~= nil then
+        local markers = snap.marker
+        for i = 0, MAX_RADAR_TRACES - 1 do
+            local icon = radarTrace[i]
+            local marker = false
+            if bit.band(icon.m_Flags1, RADAR_FLAGS1.TRACKING) ~= 0 and icon.m_nBlipSprite == RADAR_SPRITE_NONE then
+                local display, blipType = radarBlipFields(icon.m_Flags2)
+                -- tonumber: a cdata key matches no plain id.
+                local id = tonumber(icon.m_nColour)
+                if blipShowsOnRadar(display) and blipType == BLIP_COORD and drawn[id] ~= pass
+                   and traceIsPlayerMarker(icon) then
+                    drawn[id] = pass
+                    marker = id
+                    local color = sampGetPlayerColor(id)
+                    if playerShown(color) then
+                        n = n + 1
+                        ids[n], peds[n], traces[n], colors[n] = id, false, i, color
+                    end
+                end
+            end
+            markers[i] = marker
+        end
     end
-    for i = 0, MAX_RADAR_TRACES - 1 do
-        local icon = radarTrace[i]
-        if bit.band(icon.m_Flags1, RADAR_FLAGS1.TRACKING) ~= 0 and icon.m_nBlipSprite == RADAR_SPRITE_NONE then
-            local display, blipType = radarBlipFields(icon.m_Flags2)
-            -- tonumber: a cdata key matches no plain id.
-            local id = tonumber(icon.m_nColour)
-            if blipShowsOnRadar(display) and blipType == BLIP_COORD
-               and traceIsPlayerMarker(icon) and drawn[id] ~= pass then
-                drawn[id] = pass
-                renderPlayer(drawList, scrollX, scrollY, windowPos, name,
-                    icon.m_vPosition.x, icon.m_vPosition.y, icon.m_vPosition.z,
-                    safeGetPlayerColor(id))
+    snap.n = n
+end
+
+local function fastmapPlayers(drawList, scrollX, scrollY, windowPos, name)
+    local snap = mark.plr
+    local now = os.clock() * 1000
+    if now - snap.at >= PLAYER_REFRESH_MS then
+        snap.at = now
+        refreshPlayers(snap)
+    end
+    local ids, peds, traces, colors = snap.id, snap.ped, snap.trace, snap.color
+    for i = 1, snap.n do
+        local handle = peds[i]
+        if handle then
+            -- streamed out since the scan: no ped to read
+            if doesCharExist(handle) then
+                local px, py, pz = getCharCoordinates(handle)
+                renderPlayer(drawList, scrollX, scrollY, windowPos, name, px, py, pz, colors[i])
+            end
+        else
+            -- still that player's marker: a freed slot is reused
+            local icon = radarTrace[traces[i]]
+            if bit.band(icon.m_Flags1, RADAR_FLAGS1.TRACKING) ~= 0 and icon.m_nColour == ids[i] then
+                local p = icon.m_vPosition
+                renderPlayer(drawList, scrollX, scrollY, windowPos, name, p.x, p.y, p.z, colors[i])
             end
         end
     end
@@ -2419,6 +2478,19 @@ local function renderMap(name)
         end
 
         if name == "MiniMap" then
+            local s = mark.still
+            local heading, orient, zoom = getCharHeading(PLAYER_PED), getGameRadarOrientation(), mapData.zoom[0]
+            local now, range = os.clock(), radarM.range()
+            -- a zoom the range does not explain: the preset easing, a resize
+            s.changed = s.zoom == nil or math.abs(zoom / s.zoom - s.range / range) > 1e-4
+            -- pixels a second between the last two draws (M.minimapHz)
+            s.speed = s.changed and math.huge
+                or mark.shift(s, playerX, playerY, heading, orient, range) / math.max(now - s.at, 0.001)
+            s.x, s.y, s.heading, s.orient, s.zoom, s.at = playerX, playerY, heading, orient, zoom, now
+            s.range = range
+            s.scale = baseSize[0] * 12 * zoom / 6000   -- pixels per world unit
+            s.radius = math.max(mapData.childSize.x, mapData.childSize.y) * 0.5
+            s.alpha = radarM.alpha()
             currentMapRotationEnabled = false
             currentMapRotationCenterX, currentMapRotationCenterY = nil, nil
         end
@@ -2434,6 +2506,39 @@ local function renderMap(name)
     currentFrameInset = 0
     mapRound.shape = SHAPE_RECT
     mark.orientCaching, mark.orient = false, nil
+end
+
+-- How far the picture has shifted since `s` (a MiniMap draw), in pixels: the
+-- map sliding under you, its edge as the camera turns it, the arrow's tip.
+local STILL_PX, ARROW_PX = 0.5, 12
+function mark.shift(s, x, y, heading, orient, range)
+    local slide = math.max(math.abs(x - s.x), math.abs(y - s.y)) * s.scale
+    -- the radar range breathes with speed: the rim moves as it does
+    slide = math.max(slide, math.abs(range - s.range) / s.range * s.radius)
+    local turn = math.abs(orient - s.orient)
+    turn = math.min(turn, 2 * math.pi - turn) * s.radius
+    local arrow = math.abs(heading - s.heading)
+    arrow = math.rad(math.min(arrow, 360 - arrow)) * ARROW_PX
+    return math.max(slide, turn, arrow)
+end
+
+--[[
+    minimapHz(full, still) -> how often the MiniMap needs redrawing so that it
+    is never more than half a pixel behind: `full` while it is that far off
+    already, zooms or flashes; otherwise the rate its last two draws moved at
+    (driving, the map slides a fraction of a pixel a frame), at least `still`
+    - other blips move at the network's rate.
+]]
+function M.minimapHz(full, still)
+    local s = mark.still
+    if s.changed ~= false or mark.zonesFlash.MiniMap or radarM.flashing() then return full end
+    if math.abs(radarM.alpha() - s.alpha) > 0.001 then return full end
+    if not doesCharExist(PLAYER_PED) then return full end
+    local x, y = getCharCoordinates(PLAYER_PED)
+    if mark.shift(s, x, y, getCharHeading(PLAYER_PED), getGameRadarOrientation(), radarM.range()) >= STILL_PX then
+        return full
+    end
+    return math.min(full, math.max(still, s.speed / STILL_PX))
 end
 
 -- Public surface: the entry's renderFunctions and the icon-size calls.
