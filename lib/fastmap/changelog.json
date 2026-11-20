@@ -1,6 +1,12 @@
 {
     "entries": [
         {
+            "version": "0.2.11",
+            "changes": [
+                "New defaults for a fresh install: a round mini map where the radar was, 602 x 368 at 0.75x with a black border and bigger icons, north-only compass, darker map and stronger turfs; the full map on with the HD texture, a black border and 155 px of screen edge, its compass hidden; both redraw at the monitor's rate. An existing setup keeps its own settings."
+            ]
+        },
+        {
             "version": "0.2.10",
             "changes": [
                 "The mini map costs less while you move: it redraws as each half pixel of movement passes instead of on every frame, so a slow slide across the map takes a fraction of the redraws and a fast turn still gets them all.",

@@ -1,10 +1,10 @@
 {
-    "version": "0.2.10",
-    "lastversion": "0.2.9",
+    "version": "0.2.11",
+    "lastversion": "0.2.10",
     "updatedBy": "akacross",
     "date": "11/20/26",
-    "time": "13:40",
-    "timestamp": 1795200034,
+    "time": "13:58",
+    "timestamp": 1795201091,
     "modules": {
         "assets": {
             "fastmap/sa_map.dds": {
@@ -33,9 +33,9 @@
             }
         },
         "entry": "fastmap.lua",
-        "entrySha256": "2f013f822a0efb2f664903e4a9c8a9d91bab370a709566c100e40d4cf30ab1af",
-        "entrySize": 83388,
-        "entryUrl": "https://gitlab.com/akacross/fastmap/-/raw/v0.2.10/fastmap.lua",
+        "entrySha256": "023b3b72d834ef95ed155dc8dff9a43a662e9d720adc22d6e261664a4ba6f4fa",
+        "entrySize": 83312,
+        "entryUrl": "https://gitlab.com/akacross/fastmap/-/raw/v0.2.11/fastmap.lua",
         "files": {
             "akacross/app.lua": {
                 "sha256": "ab5d708013e8371c17584898a162eb24872f8e50f5709e91fa079a9682224e29",
@@ -421,86 +421,86 @@
             "fastmap/capture.lua": {
                 "sha256": "0daf236cc1cc7898fa30490935c23435e06d879f1e73abe98ca1948eee9e4b77",
                 "size": 193,
-                "url": "https://gitlab.com/akacross/fastmap/-/raw/v0.2.10/lib/fastmap/capture.lua",
+                "url": "https://gitlab.com/akacross/fastmap/-/raw/v0.2.11/lib/fastmap/capture.lua",
                 "version": "0.2.0"
             },
             "fastmap/changelog.json": {
-                "sha256": "99041d6c030863a722c0c701983022ec27a5c2f0f1f028655261709b3d0d851d",
-                "size": 6265,
-                "url": "https://gitlab.com/akacross/fastmap/-/raw/v0.2.10/lib/fastmap/changelog.json",
-                "version": "0.2.10"
+                "sha256": "a33c5e9548e93a029c7f9286f43f9816f7e0096d18d8cc1f7e9771a6a31c5987",
+                "size": 6732,
+                "url": "https://gitlab.com/akacross/fastmap/-/raw/v0.2.11/lib/fastmap/changelog.json",
+                "version": "0.2.11"
             },
             "fastmap/fastmap.lua": {
                 "sha256": "d97c341a07068216d693e0bfe8598d8b2492bb431b8d0043c808728724cb9069",
                 "size": 113176,
-                "url": "https://gitlab.com/akacross/fastmap/-/raw/v0.2.10/lib/fastmap/fastmap.lua",
+                "url": "https://gitlab.com/akacross/fastmap/-/raw/v0.2.11/lib/fastmap/fastmap.lua",
                 "version": "0.6.8"
             },
             "fastmap/gps/astar.lua": {
                 "sha256": "177f4977b9215fb61dd78d20824231580816512cb52a1daded1f67bc8ea9989f",
                 "size": 21409,
-                "url": "https://gitlab.com/akacross/fastmap/-/raw/v0.2.10/lib/fastmap/gps/astar.lua",
+                "url": "https://gitlab.com/akacross/fastmap/-/raw/v0.2.11/lib/fastmap/gps/astar.lua",
                 "version": "0.1.1"
             },
             "fastmap/gps/config.lua": {
-                "sha256": "d24d6a6da45a3938b9c3fd98dde9f7e15d896a596aaa943e5ae8e19aff08aa1c",
+                "sha256": "49a861c9fe9b3f8952d031ce4d505555c365eaea2c2028e9c5b4b9435b88280f",
                 "size": 10896,
-                "url": "https://gitlab.com/akacross/fastmap/-/raw/v0.2.10/lib/fastmap/gps/config.lua",
-                "version": "0.1.3"
+                "url": "https://gitlab.com/akacross/fastmap/-/raw/v0.2.11/lib/fastmap/gps/config.lua",
+                "version": "0.1.4"
             },
             "fastmap/gps/init.lua": {
                 "sha256": "723e57b363b91445980f11ea620ce38ed3d9d657ab2444046293c68076941ee4",
                 "size": 31656,
-                "url": "https://gitlab.com/akacross/fastmap/-/raw/v0.2.10/lib/fastmap/gps/init.lua",
+                "url": "https://gitlab.com/akacross/fastmap/-/raw/v0.2.11/lib/fastmap/gps/init.lua",
                 "version": "0.1.3"
             },
             "fastmap/gps/nodes.lua": {
                 "sha256": "76b6a8ebe675c74b56c5ef152be29941d13b6c02c4d1f230d73f5980ee27a514",
                 "size": 43140,
-                "url": "https://gitlab.com/akacross/fastmap/-/raw/v0.2.10/lib/fastmap/gps/nodes.lua",
+                "url": "https://gitlab.com/akacross/fastmap/-/raw/v0.2.11/lib/fastmap/gps/nodes.lua",
                 "version": "0.1.1"
             },
             "fastmap/gps/poi.lua": {
                 "sha256": "20427c22b903032d2be6d3fb90e0bd83752bb0d8205c4743e0785fd02130fc14",
                 "size": 20292,
-                "url": "https://gitlab.com/akacross/fastmap/-/raw/v0.2.10/lib/fastmap/gps/poi.lua",
+                "url": "https://gitlab.com/akacross/fastmap/-/raw/v0.2.11/lib/fastmap/gps/poi.lua",
                 "version": "0.1.1"
             },
             "fastmap/gps/render_map.lua": {
                 "sha256": "b00866d39f0c2a963af362dba21962cc30081632a77cbcecb870a11ecd18681b",
                 "size": 12660,
-                "url": "https://gitlab.com/akacross/fastmap/-/raw/v0.2.10/lib/fastmap/gps/render_map.lua",
+                "url": "https://gitlab.com/akacross/fastmap/-/raw/v0.2.11/lib/fastmap/gps/render_map.lua",
                 "version": "0.1.4"
             },
             "fastmap/gps/route.lua": {
                 "sha256": "4ec510f4a1d5877c03508d5b785a5ee81e0614d8a4b381e8d0fffa8a617b0e00",
                 "size": 17296,
-                "url": "https://gitlab.com/akacross/fastmap/-/raw/v0.2.10/lib/fastmap/gps/route.lua",
+                "url": "https://gitlab.com/akacross/fastmap/-/raw/v0.2.11/lib/fastmap/gps/route.lua",
                 "version": "0.1.1"
             },
             "fastmap/radar.lua": {
                 "sha256": "fa5eae60950534c14016f0727367f83ca31b87a4500f781b7ca6d48af05e5e6f",
                 "size": 12015,
-                "url": "https://gitlab.com/akacross/fastmap/-/raw/v0.2.10/lib/fastmap/radar.lua",
+                "url": "https://gitlab.com/akacross/fastmap/-/raw/v0.2.11/lib/fastmap/radar.lua",
                 "version": "0.1.3"
             },
             "fastmap/settings.lua": {
                 "compat": "0.3.1",
-                "sha256": "66190cc83f5d6108713482e4bc7ccd958932ea98c4ceccefb172a0c0298c54c0",
-                "size": 31945,
-                "url": "https://gitlab.com/akacross/fastmap/-/raw/v0.2.10/lib/fastmap/settings.lua",
-                "version": "0.3.3"
+                "sha256": "6b966e5a2a6642138eac8e9d24b8a272f4a6449d720c5c424129a7db5806170c",
+                "size": 31899,
+                "url": "https://gitlab.com/akacross/fastmap/-/raw/v0.2.11/lib/fastmap/settings.lua",
+                "version": "0.3.4"
             },
             "fastmap/textures.lua": {
                 "sha256": "4e2b8f6cba06d5bfe30eecc649ce788273bf078c4d7460dc04d35c37fcac69d8",
                 "size": 1223,
-                "url": "https://gitlab.com/akacross/fastmap/-/raw/v0.2.10/lib/fastmap/textures.lua",
+                "url": "https://gitlab.com/akacross/fastmap/-/raw/v0.2.11/lib/fastmap/textures.lua",
                 "version": "0.2.2"
             },
             "fastmap/tiles.lua": {
                 "sha256": "5a1be7ea65e118708d4c4027c5c879755fa5b060c54fb1c4408de13c4b76231f",
                 "size": 16781,
-                "url": "https://gitlab.com/akacross/fastmap/-/raw/v0.2.10/lib/fastmap/tiles.lua",
+                "url": "https://gitlab.com/akacross/fastmap/-/raw/v0.2.11/lib/fastmap/tiles.lua",
                 "version": "0.2.4"
             }
         },
@@ -573,17 +573,17 @@
             "akacross/urp_menu.lua": ">=0.2.0",
             "akacross/window.lua": ">=0.11.2",
             "fastmap/capture.lua": ">=0.2.0",
-            "fastmap/changelog.json": ">=0.2.10",
+            "fastmap/changelog.json": ">=0.2.11",
             "fastmap/fastmap.lua": ">=0.6.8",
             "fastmap/gps/astar.lua": ">=0.1.1",
-            "fastmap/gps/config.lua": ">=0.1.3",
+            "fastmap/gps/config.lua": ">=0.1.4",
             "fastmap/gps/init.lua": ">=0.1.3",
             "fastmap/gps/nodes.lua": ">=0.1.1",
             "fastmap/gps/poi.lua": ">=0.1.1",
             "fastmap/gps/render_map.lua": ">=0.1.4",
             "fastmap/gps/route.lua": ">=0.1.1",
             "fastmap/radar.lua": ">=0.1.3",
-            "fastmap/settings.lua": ">=0.3.3",
+            "fastmap/settings.lua": ">=0.3.4",
             "fastmap/textures.lua": ">=0.2.2",
             "fastmap/tiles.lua": ">=0.2.4"
         },
@@ -591,6 +591,6 @@
         "runtimeApi": 2,
         "runtimeRef": "v1.2.2",
         "schema": 1,
-        "version": "0.2.10"
+        "version": "0.2.11"
     }
 }

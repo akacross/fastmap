@@ -4,7 +4,7 @@
     them); akacross.ui supplies the colour editor.
 ]]
 
-local M = { _VERSION = '0.3.3', _COMPAT = '0.3.1' }
+local M = { _VERSION = '0.3.4', _COMPAT = '0.3.1' }
 
 local ffi = require('ffi')
 local imgui = require('akacross.mimgui')
@@ -187,7 +187,7 @@ local function renderMiniMapSettings()
     style.toggle('Icons On Edge', 'MiniMapEdgeIcons', FastMap.MiniMapIconsOnEdge, 3)
     imgui_funcs.CustomTooltip("Pin off-view markers to the edge of the mini map.")
     style.toggle('Circle', 'MiniMapCircle', FastMap.MiniMapCircle, 4)
-    imgui_funcs.CustomTooltip("Round the mini map all the way: the largest circle that fits, which at the default square size is the whole widget. Overrides Rounding.")
+    imgui_funcs.CustomTooltip("Round the mini map all the way: the largest circle that fits. Overrides Rounding.")
     matchRefreshToggle('MiniMapMatchRefresh')
 
     style.labelled("Icon scale")
@@ -340,7 +340,7 @@ local function renderCompassSettings()
     imgui.Spacing()
     if newMapStyle and imgui.Button(("Reset %s compass##CompassReset"):format(
             name == 'FastMap' and "full map" or "mini map")) then
-        copyInto(c, newMapStyle().Compass)
+        copyInto(c, newMapStyle(name).Compass)
     end
 end
 
@@ -371,7 +371,7 @@ local function renderStyleSettings()
     imgui.Spacing()
     if newMapStyle and imgui.Button(("Reset %s style##StyleReset"):format(
             name == 'FastMap' and "full map" or "mini map")) then
-        local d = newMapStyle()
+        local d = newMapStyle(name)
         d.Compass = nil   -- its own tab, its own reset
         copyInto(look, d)
     end

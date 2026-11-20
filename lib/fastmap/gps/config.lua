@@ -10,7 +10,7 @@
 local imgui = require('akacross.mimgui')
 local new = imgui.new
 
-local M = { _VERSION = '0.1.3' }
+local M = { _VERSION = '0.1.4' }
 
 -- Bumped when a field changes meaning (not when one is added); M.migrate
 -- rewrites an older config.
@@ -82,7 +82,7 @@ function M.build()
         -- How many nearby nodes each end may choose between: a divided road is
         -- two chains ~19 units apart, and the nearest alone made 44 of 120
         -- routes longer, by up to 2,181 units. 1 = the nearest only.
-        SnapCandidates = new.int(6),
+        SnapCandidates = new.int(5),
         HeadingBias = new.bool(true),
         HeadingWeight = new.float[1](20.0),
 

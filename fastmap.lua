@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: GPL-3.0-or-later
 script_name("fastmap")
 script_description("Full-screen world map, minimap and a path-node GPS router.")
-script_version("0.2.10")
+script_version("0.2.11")
 script_authors("akacross")
 script_url("https://gitlab.com/akacross/fastmap")
 
@@ -460,12 +460,10 @@ end
 -- ---------------------------------------------------------------------------
 -- Config
 -- ---------------------------------------------------------------------------
-local TWPURPLE = {x = 0.50, y = 0.0, z = 0.50}
-
 FastMap = {
-    Enable = new.bool(false),
-    UseHD = new.bool(false),
-    FixedNorth = new.bool(true),
+    Enable = new.bool(true),
+    UseHD = new.bool(true),
+    FixedNorth = new.bool(false),
     Waypoint = new.bool(false),
     AutoWaypoint = new.bool(false),
     WaypointPos = imgui.ImVec2(0, 0),
@@ -474,31 +472,30 @@ FastMap = {
 
     -- Overall icon scale, per map; the per-icon ratios below are shared.
     IconScale = new.float[1](2.0),
-    MiniMapIconScale = new.float[1](1.2),
+    MiniMapIconScale = new.float[1](4.8),
 
     -- Off-area icons pinned to the edge. Per map.
     IconsOnEdge = new.bool(true),
     MiniMapIconsOnEdge = new.bool(true),
 
     -- Frame thickness, per map.
-    BorderSize = new.float[1](12.0),
-    MiniMapBorderSize = new.float[1](6.0),
+    BorderSize = new.float[1](10.0),
+    MiniMapBorderSize = new.float[1](8.0),
 
     -- Corner rounding, per map, applied as WindowRounding AND an inset clip and
     -- stroke (a style var alone is hidden under the tiles). 0 is square.
     Rounding = new.float[1](18.0),
-    MiniMapRounding = new.float[1](16.0),
+    MiniMapRounding = new.float[1](42.0),
 
     -- Circle overrides Rounding: the circle inscribed in the window (radius off
     -- the short side). The map is cut to it, blips pin to it, and
     -- lib/fastmap/fastmap.lua strokes it (ImGui has no circular window).
     Circle = new.bool[1](false),
-    MiniMapCircle = new.bool[1](false),
+    MiniMapCircle = new.bool[1](true),
 
-    -- Extra pixels on each map icon's quad (once tied to the frame thickness;
-    -- these defaults keep the old sizes).
+    -- Extra pixels on each map icon's quad.
     IconPadding = new.float[1](12.0),
-    MiniMapIconPadding = new.float[1](6.0),
+    MiniMapIconPadding = new.float[1](12.0),
 
     -- The full map's starting zoom; the wheel still zooms freely.
     Zoom = new.float[1](2.0),
@@ -506,31 +503,31 @@ FastMap = {
     -- The mini map's radius is the radar range (180 on foot, out to 350 with
     -- speed or altitude) times one of these presets (fastmap.radar explains
     -- the multiplier). The zoom key steps through them, GTA V style, easing in.
-    -- 1.0 is the game's radar. MiniMapZoomPreset is 0-based (the middle is the
-    -- default; the first press zooms out).
-    MiniMapZoomPresets = new.float[3](0.6, 1.0, 1.8),
-    MiniMapZoomPreset = new.int(1),
+    -- 1.0 is the game's radar. MiniMapZoomPreset is 0-based (the closest is the
+    -- default).
+    MiniMapZoomPresets = new.float[3](0.46, 1.0, 1.8),
+    MiniMapZoomPreset = new.int(0),
 
     -- The mini map's own scale over the RESOLUTION factor, not the UI slider (a
     -- game overlay where the radar was, not menu chrome).
-    MiniMapScale = new.float[1](1.0),
+    MiniMapScale = new.float[1](0.75),
     -- Redraw at the monitor's refresh rate: the mini map instead of 60 Hz
     -- (menu.MiniMap.refresh), the full map open instead of 30
-    -- (menu.FastMap.idle). Off by default: frame time on a fast screen.
-    MatchRefresh = new.bool(false),
+    -- (menu.FastMap.idle).
+    MatchRefresh = new.bool(true),
     -- Use each detail pack once downloaded (Interface > Detail tiles); off keeps
     -- the file and draws the overview.
-    TilesMap512 = new.bool(true),
+    TilesMap512 = new.bool(false),
     TilesHD512 = new.bool(true),
     TilesHD1024 = new.bool(true),
 
-    -- The two map windows' frame colours; default to the theme accent.
-    BorderColor = imgui.ImVec4(TWPURPLE.x, TWPURPLE.y, TWPURPLE.z, 1.0),
-    MiniMapBorderColor = imgui.ImVec4(TWPURPLE.x, TWPURPLE.y, TWPURPLE.z, 1.0),
+    -- The two map windows' frame colours.
+    BorderColor = imgui.ImVec4(0, 0, 0, 1.0),
+    MiniMapBorderColor = imgui.ImVec4(0, 0, 0, 1.0),
     -- FastMap fills the screen minus this padding (px) on each edge.
-    EdgePadding = new.float[1](24.0),
+    EdgePadding = new.float[1](155.0),
     -- MiniMap base size (design px at 1.0x UI scale); rendered size = base x factor.
-    MiniMapSize = new.float[2](350.0, 350.0),
+    MiniMapSize = new.float[2](602.0, 368.0),
     -- The map key: 0 = HOLD (open while held), 1 = TOGGLE.
     KeyMode = new.int(0),
     -- Per-marker-type sizes, per map (one set cannot suit a 350px minimap and
@@ -542,15 +539,15 @@ FastMap = {
         Vehicle = new.float[1](2.0),
         Player = new.float[1](3.2),
         MainPlayer = new.float[1](2.0),
-        Compass = new.float[1](3.8)
+        Compass = new.float[1](4.0)
     },
     MiniMapIconSizes = {
-        Checkpoint = new.float[1](3.5),
+        Checkpoint = new.float[1](3.79),
         Icon = new.float[1](2.5),
         Vehicle = new.float[1](2.0),
-        Player = new.float[1](3.2),
-        MainPlayer = new.float[1](2.0),
-        Compass = new.float[1](3.8)
+        Player = new.float[1](2.72),
+        MainPlayer = new.float[1](1.94),
+        Compass = new.float[1](3.36)
     }
 }
 
@@ -558,23 +555,25 @@ FastMap = {
 ICON_SIZE_KEYS = {"Checkpoint", "Icon", "Vehicle", "Player", "MainPlayer", "Compass"}
 
 -- How the maps look (the Compass and Style tabs, style.json), per map. Colours
--- are ImVec4 with alpha. A function, so a tab can reset one map to a fresh set.
-local function newMapStyle()
+-- are ImVec4 with alpha. A function, so a tab can reset one map ('FastMap' or
+-- 'MiniMap') to a fresh set.
+local function newMapStyle(name)
+    local mini = name == 'MiniMap'
     return {
         Compass = {
-            Show = new.bool(true),
-            NorthOnly = new.bool(false),
-            Box = imgui.ImVec4(0, 0, 0, 0.6),
+            Show = new.bool(mini),
+            NorthOnly = new.bool(mini),
+            Box = imgui.ImVec4(0, 0, 0, mini and 1.0 or 0.6),
             Border = imgui.ImVec4(1, 1, 1, 1),
             Letter = imgui.ImVec4(1, 1, 1, 1),
-            BorderWidth = new.float[1](2.0),
-            Rounding = new.float[1](0.22),    -- of the box's side: 0 square, 0.5 round
-            LetterScale = new.float[1](1.0),
+            BorderWidth = new.float[1](mini and 0.0 or 2.0),
+            Rounding = new.float[1](mini and 0.5 or 0.22),    -- of the box's side: 0 square, 0.5 round
+            LetterScale = new.float[1](mini and 0.91 or 1.0),
             Inset = new.float[1](0.0),        -- px further in from the map's edge
-            Opacity = new.float[1](1.0),
+            Opacity = new.float[1](mini and 0.75 or 1.0),
         },
         -- times the alpha the server gave each zone
-        GangZoneOpacity = new.float[1](1.0),
+        GangZoneOpacity = new.float[1](mini and 0.8 or 0.5),
         Markers = {
             -- Every height marker's outline and your arrow's; multiplied by the
             -- marker's own alpha.
@@ -584,14 +583,14 @@ local function newMapStyle()
             Vehicle = imgui.ImVec4(0x8A / 255, 0xBF / 255, 0xF5 / 255, 0.5),
         },
         -- the map image only; markers, turfs and the route are not dimmed
-        MapBrightness = new.float[1](1.0),
+        MapBrightness = new.float[1](mini and 0.7 or 1.0),
         MapOpacity = new.float[1](1.0),
     }
 end
 
 Style = {
-    FastMap = newMapStyle(),
-    MiniMap = newMapStyle(),
+    FastMap = newMapStyle('FastMap'),
+    MiniMap = newMapStyle('MiniMap'),
     -- The compass letters' face on both maps (baked once): a family from the
     -- picker, empty for the mod's own face.
     CompassFont = '',
@@ -608,7 +607,7 @@ Settings = {
 Windows = {
     positions = {
         FastMap = imgui.ImVec2(screenRes.x / 2, screenRes.y / 2),
-        MiniMap = imgui.ImVec2(screenRes.x - (screenRes.x * 0.5), screenRes.y - (screenRes.y * 0.5)),
+        MiniMap = imgui.ImVec2(screenRes.x * 0.1505, screenRes.y * 0.8324),   -- where the radar was
         Settings = imgui.ImVec2(screenRes.x / 2, screenRes.y / 2),
     },
     states = {
