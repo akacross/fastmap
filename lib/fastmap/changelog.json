@@ -1,6 +1,12 @@
 {
     "entries": [
         {
+            "version": "0.2.13",
+            "changes": [
+                "Updates and repairs now come from updates.akacross.com, with GitHub as the fallback when it is down; GitLab is no longer used. Built on shared runtime 1.4.0."
+            ]
+        },
+        {
             "version": "0.2.12",
             "changes": [
                 "The minimap redraws only when something on it changes unless a 3D GPS route is drawing. Before, owning the route kept it rebuilding on every game frame.",

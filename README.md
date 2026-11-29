@@ -3,7 +3,7 @@
 A full-screen world map, a mini map that replaces the game radar, and a
 path-node GPS router. A MoonLoader script for GTA San Andreas / SA-MP.
 
-Extracted from [autobind](https://gitlab.com/akacross/autobind); it runs
+Extracted from [autobind](https://github.com/akacross/autobind); it runs
 standalone and requires nothing from it.
 
 ![The full-screen map, with a GPS route from the player to a destination](media/map.png)

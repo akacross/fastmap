@@ -1,9 +1,9 @@
 -- SPDX-License-Identifier: GPL-3.0-or-later
 script_name("fastmap")
 script_description("Full-screen world map, minimap and a path-node GPS router.")
-script_version("0.2.12")
+script_version("0.2.13")
 script_authors("akacross")
-script_url("https://gitlab.com/akacross/fastmap")
+script_url("https://github.com/akacross/fastmap")
 
 -- Profiler first (akacross.perf): it has to see every wait() and event handler
 -- this script registers. Inert until /perf turns it on for every mod at once.
@@ -23,7 +23,7 @@ local scriptName    = thisScriptRef.name
 local scriptVersion = thisScriptRef.version
 local shortName     = "fm"
 local MOD_ID        = 'fastmap'
-local REPO_URL      = 'https://gitlab.com/akacross/fastmap'
+local REPO_URL      = 'https://updates.akacross.com/akacross/fastmap'
 local RELEASE_REF   = 'v' .. scriptVersion
 
 -- Exit gate: set in onScriptTerminate so the draw callback stops before the D3D
@@ -75,27 +75,27 @@ local DEPENDENCIES = {
 local ASSETS = {
     {
         path = 'fastmap/sa_map.dds',
-        url = 'https://gitlab.com/akacross/assets/-/raw/main/sa_map.dds',
+        url = 'https://updates.akacross.com/akacross/assets/-/raw/main/sa_map.dds',
         fallback = {
             path = 'fastmap/sa_map.png',
-            url = 'https://gitlab.com/akacross/assets/-/raw/main/sa_map.png',
+            url = 'https://updates.akacross.com/akacross/assets/-/raw/main/sa_map.png',
         },
     },
     {
         path = 'fastmap/sa_map_icons.dds',
-        url = 'https://gitlab.com/akacross/assets/-/raw/main/sa_map_icons.dds',
+        url = 'https://updates.akacross.com/akacross/assets/-/raw/main/sa_map_icons.dds',
         fallback = {
             path = 'fastmap/sa_map_icons.png',
-            url = 'https://gitlab.com/akacross/assets/-/raw/main/sa_map_icons.png',
+            url = 'https://updates.akacross.com/akacross/assets/-/raw/main/sa_map_icons.png',
         },
     },
     {
         path = 'fastmap/sa_map_hd.dds',
-        url = 'https://gitlab.com/akacross/assets/-/raw/main/sa_map_hd.dds',
+        url = 'https://updates.akacross.com/akacross/assets/-/raw/main/sa_map_hd.dds',
         lazy = true,
         fallback = {
             path = 'fastmap/sa_map_hd.png',
-            url = 'https://gitlab.com/akacross/assets/-/raw/main/sa_map_hd.png',
+            url = 'https://updates.akacross.com/akacross/assets/-/raw/main/sa_map_hd.png',
         },
     },
 }
@@ -106,10 +106,10 @@ local ASSETS = {
 -- replaces anything. The 1024 px pack is over GitLab's file limit: akacross.com.
 local TILE_PACKS = {
     {key = 'mapTiles512', toggle = 'TilesMap512', label = 'Drawn map, 512 px', hd = false,
-     url = 'https://gitlab.com/akacross/assets/-/raw/main/sa_map_tiles_512.pak',
+     url = 'https://updates.akacross.com/akacross/assets/-/raw/main/sa_map_tiles_512.pak',
      size = 25187344, sha256 = '4dddeb0f22128d0534b15d8b0b639ca45fd6a24a6506ca64c9c2a8f5904268c5'},
     {key = 'mapHDTiles512', toggle = 'TilesHD512', label = 'Satellite, 512 px', hd = true,
-     url = 'https://gitlab.com/akacross/assets/-/raw/main/sa_map_hd_tiles_512.pak',
+     url = 'https://updates.akacross.com/akacross/assets/-/raw/main/sa_map_hd_tiles_512.pak',
      size = 25187344, sha256 = '0aa3069ff039e14b48cd88d322967bdf8f3290904bb27da0e53ff46b47aaf1ca'},
     {key = 'mapHDTiles1024', toggle = 'TilesHD1024', label = 'Satellite, 1024 px', hd = true,
      url = 'https://akacross.com/download?file=sa_map_hd_tiles_1024.pak',
@@ -854,7 +854,7 @@ Windows.states.Settings[0] = false
 -- ---------------------------------------------------------------------------
 -- 39 MB of atlases, fetched through akacross.deps tier 1 (validated, settled,
 -- staged). Optional: without deps the mod runs and says it cannot fetch.
-local ASSETS_URL = "https://gitlab.com/akacross/assets/-/raw/main/"
+local ASSETS_URL = "https://updates.akacross.com/akacross/assets/-/raw/main/"
 
 local function newAssetInstaller()
     return deps.newInstaller{
