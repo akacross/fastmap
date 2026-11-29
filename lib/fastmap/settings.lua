@@ -4,7 +4,7 @@
     them); akacross.ui supplies the colour editor.
 ]]
 
-local M = { _VERSION = '0.3.4', _COMPAT = '0.3.1' }
+local M = { _VERSION = '0.3.5', _COMPAT = '0.3.1' }
 
 local ffi = require('ffi')
 local imgui = require('akacross.mimgui')
@@ -46,7 +46,7 @@ end
 --- The map key's hold-vs-toggle mode; the entry passes its FastMap table.
 function M.renderMapKeyMode(cfg)
     imgui.PushItemWidth(scaleM.f(200))
-    imgui.ComboStr("##MapKeyMode", cfg.KeyMode, "Hold to view\0Toggle open/closed\0\0")
+    imgui.Combo_Str("##MapKeyMode", cfg.KeyMode, "Hold to view\0Toggle open/closed\0\0")
     imgui.PopItemWidth()
     imgui_funcs.CustomTooltip(
         "Hold: the map is open while the key is held and closes when you let go.\nToggle: press once to open, press again to close.")
@@ -266,9 +266,9 @@ local function copyInto(dst, src)
 end
 
 local function styleSwitch()
-    imgui.RadioButtonIntPtr("Full Map##StyleMapFull", styleMap, 0)
+    imgui.RadioButton("Full Map##StyleMapFull", styleMap, 0)
     imgui.SameLine()
-    imgui.RadioButtonIntPtr("Mini Map##StyleMapMini", styleMap, 1)
+    imgui.RadioButton("Mini Map##StyleMapMini", styleMap, 1)
     imgui_funcs.CustomTooltip("Which map this tab edits. Each has its own look.")
     local name = styleMap[0] == 0 and 'FastMap' or 'MiniMap'
     return name, Style[name]
@@ -554,7 +554,7 @@ local function renderGpsRouteLine()
     uiM.editColor('##Gps Route Color Editor', gpsRouteClr, Gps.RouteColor, "Route", true)
     imgui.SameLine()
     uiM.editColor('##Gps Outline Color Editor', gpsOutlineClr, Gps.RouteOutlineColor, "Outline", true)
-    imgui.ComboStr("##GpsUnits", Gps.Units, "Metric\0Imperial\0\0")
+    imgui.Combo_Str("##GpsUnits", Gps.Units, "Metric\0Imperial\0\0")
     imgui_funcs.CustomTooltip("Display units for distance. Everything internal stays in world units.")
 end
 

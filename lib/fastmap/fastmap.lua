@@ -14,7 +14,7 @@ local radarM = require('fastmap.radar')
 -- sets it up and pumps it).
 local tilesM = require('fastmap.tiles')
 
-local M = { _VERSION = '0.6.8' }
+local M = { _VERSION = '0.6.9' }
 
 -- Loaded after this module: resolved on first use.
 local captureM
@@ -180,12 +180,14 @@ local mark = {v1 = imgui.ImVec2(0, 0), v2 = imgui.ImVec2(0, 0), v3 = imgui.ImVec
               -- the last pass's window name -> a shown turf flashes
               zonesFlash = {},
               -- what the last MiniMap draw showed (M.minimapHz)
-              still = {}}
+              still = {},
+              -- Dummy's size. One ImVec2, rewritten, instead of one a draw.
+              sz = imgui.ImVec2(0, 0)}
 function mark.sv(v, x, y) v.x, v.y = x, y; return v end
 function mark.u32(r, g, b, a)
     local c = mark.c
     c.x, c.y, c.z, c.w = r, g, b, a
-    return imgui.GetColorU32Vec4(c)
+    return imgui.GetColorU32_Vec4(c)
 end
 
 local CCamera = ffi.cast("void*", 0xB6F028)
@@ -764,9 +766,9 @@ local function drawMapFrame(drawList, name, borderSize)
         local v = frameVerts[i - 1]
         v.x, v.y = framePx[i], framePy[i]
     end
-    local col = imgui.GetColorU32Vec4((name == "MiniMap")
+    local col = imgui.GetColorU32_Vec4((name == "MiniMap")
         and FastMap.MiniMapBorderColor or FastMap.BorderColor)
-    drawList:AddPolyline(frameVerts, n, col, true, borderSize)
+    drawList:AddPolyline(frameVerts, n, col, borderSize, imgui.DrawFlags.Closed)
 end
 
 -- `drawHalf`: the half extent actually drawn when wider than the pinned box
@@ -1671,7 +1673,7 @@ local function outlinedBox(drawList, bx, by, box, fillCol, lineCol, width, round
         drawList:AddRect(
             sv(mark.v1, bx - (width / 2), by - (width / 2)),
             sv(mark.v2, bx + box + (width / 2), by + box + (width / 2)),
-            lineCol, 0.0, 0, width)
+            lineCol, 0.0, width)
     end
 end
 
@@ -1864,7 +1866,7 @@ local function fastmapVehicles(drawList, scrollX, scrollY, windowPos, name)
     v.zoom = mapData.zoom[0]
     v.borderSize = mapData.borderSizes.Vehicle[0] * outlineWidth(name)
     local look = styleOf(name)
-    local emptyCol = imgui.GetColorU32Vec4(look and look.Markers.Vehicle or STYLE_VEHICLE)
+    local emptyCol = imgui.GetColorU32_Vec4(look and look.Markers.Vehicle or STYLE_VEHICLE)
     v.lineCol = outlineColor(name, 1.0)
     local _, _, playerZ = getCharCoordinates(PLAYER_PED)
     v.playerZ = playerZ
@@ -2056,7 +2058,7 @@ local function fastmapCompass(drawList, scrollX, scrollY, windowPos, name)
             drawList:AddRectFilled(sv(mark.v1, left, top), sv(mark.v2, right, bottom), boxCol, cr)
             if borderSize > 0 then
                 -- nil, not 0, for rounding_corners: 0 is truthy and means "no corners".
-                drawList:AddRect(sv(mark.v1, left, top), sv(mark.v2, right, bottom), lineCol, cr, nil, borderSize)
+                drawList:AddRect(sv(mark.v1, left, top), sv(mark.v2, right, bottom), lineCol, cr, borderSize)
             end
             if overlayFont then
                 local ts = overlayFont:CalcTextSizeA(labelPx, 9999.0, 0.0, c.label)
@@ -2104,13 +2106,16 @@ local function fastmapMainPlayer(drawList, mapX, mapY, scrollX, scrollY, windowP
     local leftX, leftY = rot(-B, -W)
     local rightX, rightY = rot(-B, W)
 
-    local p1 = imgui.ImVec2(screenX + tipX, screenY + tipY)
-    local p2 = imgui.ImVec2(screenX + leftX, screenY + leftY)
-    local p3 = imgui.ImVec2(screenX + rightX, screenY + rightY)
+    -- Scratch vecs: AddTriangle copies them. Three new ImVec2 a draw was the
+    -- mainPlayer row's allocation (about 114 KB/s at the game's frame rate).
+    local sv = mark.sv
+    local p1 = sv(mark.v1, screenX + tipX, screenY + tipY)
+    local p2 = sv(mark.v2, screenX + leftX, screenY + leftY)
+    local p3 = sv(mark.v3, screenX + rightX, screenY + rightY)
 
     -- Half the border, the outline it was tuned to (see outlinedTriangle).
     outlinedTriangle(drawList, p1, p2, p3,
-        imgui.GetColorU32Vec4(look and look.Markers.You or STYLE_YOU),
+        imgui.GetColorU32_Vec4(look and look.Markers.You or STYLE_YOU),
         outlineColor(name, 1.0),
         borderSize * 0.5 * outlineWidth(name))
 end
@@ -2197,7 +2202,7 @@ local function fastmapHorizon(drawList, windowPos, name, radiusPx)
     local half = 1000 * k
     if top >= bottom then return end
     drawMapZoneRect(drawList, cx - half, top, cx + half, bottom,
-        imgui.GetColorU32Vec4(imgui.ImVec4(HORIZON_COLOUR[1], HORIZON_COLOUR[2],
+        imgui.GetColorU32_Vec4(imgui.ImVec4(HORIZON_COLOUR[1], HORIZON_COLOUR[2],
             HORIZON_COLOUR[3], HORIZON_COLOUR[4])))
 end
 
@@ -2242,17 +2247,14 @@ local function fastmapFlightControls(drawList, windowPos, name)
         drawList:AddRectFilled(
             imgui.ImVec2(trackX0, trackY0),
             imgui.ImVec2(trackX1, trackY1),
-            imgui.GetColorU32Vec4(imgui.ImVec4(10 / 255, 10 / 255, 10 / 255, 100 / 255)),
+            imgui.GetColorU32_Vec4(imgui.ImVec4(10 / 255, 10 / 255, 10 / 255, 100 / 255)),
             rounding
         )
-        -- nil, not 0, for rounding_corners: mimgui substitutes its default only
-        -- for an absent argument.
         drawList:AddRect(
             imgui.ImVec2(trackX0, trackY0),
             imgui.ImVec2(trackX1, trackY1),
-            imgui.GetColorU32Vec4(imgui.ImVec4(accent.x, accent.y, accent.z, 0.85)),
+            imgui.GetColorU32_Vec4(imgui.ImVec4(accent.x, accent.y, accent.z, 0.85)),
             rounding,
-            nil,
             outline
         )
 
@@ -2273,7 +2275,7 @@ local function fastmapFlightControls(drawList, windowPos, name)
         drawList:AddRectFilled(
             imgui.ImVec2(lineCX - lineHalfW, lineY - lineThickness),
             imgui.ImVec2(lineCX + lineHalfW, lineY),
-            imgui.GetColorU32Vec4(imgui.ImVec4(200 / 255, 200 / 255, 200 / 255, 200 / 255)),
+            imgui.GetColorU32_Vec4(imgui.ImVec4(200 / 255, 200 / 255, 200 / 255, 200 / 255)),
             lineThickness / 2
         )
     end
@@ -2293,7 +2295,7 @@ local function fastmapFlightControls(drawList, windowPos, name)
 
         drawList:AddCircle(
             imgui.ImVec2(cx, cy), radius,
-            imgui.GetColorU32Vec4(imgui.ImVec4(accent.x, accent.y, accent.z, 0.35)),
+            imgui.GetColorU32_Vec4(imgui.ImVec4(accent.x, accent.y, accent.z, 0.35)),
             48,
             tickWidth
         )
@@ -2308,7 +2310,7 @@ local function fastmapFlightControls(drawList, windowPos, name)
             drawList:AddLine(
                 imgui.ImVec2(cx + ux * inner, cy + uy * inner),
                 imgui.ImVec2(cx + ux * radius, cy + uy * radius),
-                imgui.GetColorU32Vec4(imgui.ImVec4(
+                imgui.GetColorU32_Vec4(imgui.ImVec4(
                     isMarker and accent.x or 1.0,
                     isMarker and accent.y or 1.0,
                     isMarker and accent.z or 1.0,
@@ -2325,7 +2327,7 @@ local function fastmapFlightControls(drawList, windowPos, name)
             imgui.ImVec2(cx, cy - radius),
             imgui.ImVec2(cx - indexHalf, indexTop),
             imgui.ImVec2(cx + indexHalf, indexTop),
-            imgui.GetColorU32Vec4(imgui.ImVec4(1, 1, 1, 0.9))
+            imgui.GetColorU32_Vec4(imgui.ImVec4(1, 1, 1, 0.9))
         )
     end
 end
@@ -2334,8 +2336,8 @@ local function renderMap(name)
     mark.orientCaching, mark.orient = true, nil
     local mapData = customMapData[name]
     imgui.SetCursorPos(imgui.ImVec2(0, 0))
-    imgui.PushStyleVarVec2(imgui.StyleVar.ItemSpacing, windowSpacing)
-    if imgui.BeginChild("MapScrollRegion", mapData.childSize, false, imgui.WindowFlags.NoScrollbar + imgui.WindowFlags.NoScrollWithMouse) then
+    imgui.PushStyleVar(imgui.StyleVar.ItemSpacing, windowSpacing)
+    if imgui.BeginChild("MapScrollRegion", mapData.childSize, imgui.ChildFlags.None, imgui.WindowFlags.NoScrollbar + imgui.WindowFlags.NoScrollWithMouse) then
         local childStartPos = imgui.GetCursorPos()
         local playerX, playerY, playerZ = getCharCoordinates(PLAYER_PED)
         if name == "MiniMap" then
@@ -2358,11 +2360,11 @@ local function renderMap(name)
 
         -- The radar's state for this frame; the full map keeps the defaults.
         local blank, radiusPx = false, 0
-        mapDrawn, blipsOnly, drawTint = true, false, imgui.GetColorU32Vec4(imgui.ImVec4(1, 1, 1, 1))
+        mapDrawn, blipsOnly, drawTint = true, false, imgui.GetColorU32_Vec4(imgui.ImVec4(1, 1, 1, 1))
         local look = styleOf(name)
         if look then
             local b = look.MapBrightness[0]
-            mapTint = imgui.GetColorU32Vec4(imgui.ImVec4(b, b, b, look.MapOpacity[0]))
+            mapTint = imgui.GetColorU32_Vec4(imgui.ImVec4(b, b, b, look.MapOpacity[0]))
         else
             mapTint = drawTint
         end
@@ -2405,10 +2407,11 @@ local function renderMap(name)
 
         if not blank then
             -- Tiles and turfs are cut as emitted: the scissor is their bounding
-            -- box.
+            -- box. PushClipRect copies the vecs, so the scratch pair is safe.
+            local sv = mark.sv
             drawList:PushClipRect(
-                imgui.ImVec2(mapRound.x1, mapRound.y1),
-                imgui.ImVec2(mapRound.x2, mapRound.y2), false)
+                sv(mark.v1, mapRound.x1, mapRound.y1),
+                sv(mark.v2, mapRound.x2, mapRound.y2), false)
             mark.timed(name, 'tiles', fastmapRenderMap, drawList, scrollX, scrollY, windowPos, name)
             mark.timed(name, 'gangzones', fastmapGangzones, drawList, scrollX, scrollY, windowPos, name)
             mark.timed(name, 'horizon', fastmapHorizon, drawList, windowPos, name, radiusPx)
@@ -2416,21 +2419,24 @@ local function renderMap(name)
 
             -- The GPS route: over tiles and gangzones, under every blip. One
             -- polyline held by the scissor alone, in the strips a rounded rect
-            -- fully contains (cut on that staircase at a corner).
-            for i = 1, mapRound.bandCount do
-                local b = mapRound.bands[i]
-                if b[3] > b[1] and b[4] > b[2] then
-                    drawList:PushClipRect(imgui.ImVec2(b[1], b[2]), imgui.ImVec2(b[3], b[4]), false)
-                    mark.timed(name, 'gpsRoute', gps().renderRouteLayer, drawList, scrollX, scrollY, windowPos, name)
-                    drawList:PopClipRect()
+            -- fully contains (cut on that staircase at a corner). No route:
+            -- the bands are not cut at all (each one was an ImVec2 pair).
+            if gps().routeVisible() then
+                for i = 1, mapRound.bandCount do
+                    local b = mapRound.bands[i]
+                    if b[3] > b[1] and b[4] > b[2] then
+                        drawList:PushClipRect(sv(mark.v1, b[1], b[2]), sv(mark.v2, b[3], b[4]), false)
+                        mark.timed(name, 'gpsRoute', gps().renderRouteLayer, drawList, scrollX, scrollY, windowPos, name)
+                        drawList:PopClipRect()
+                    end
                 end
             end
 
             -- The border reaches half its width outside the window plus its AA
             -- fringe: a clip of its own.
             drawList:PushClipRect(
-                imgui.ImVec2(windowPos.x - borderSize - 2, windowPos.y - borderSize - 2),
-                imgui.ImVec2(windowPos.x + w + borderSize + 2, windowPos.y + h + borderSize + 2),
+                sv(mark.v1, windowPos.x - borderSize - 2, windowPos.y - borderSize - 2),
+                sv(mark.v2, windowPos.x + w + borderSize + 2, windowPos.y + h + borderSize + 2),
                 false)
             -- Blips-only has no radar disc: the frame is the disc here.
             if not blipsOnly then
@@ -2446,8 +2452,8 @@ local function renderMap(name)
                 over = math.max(borderSize, math.min(w, h) * 0.5)
             end
             drawList:PushClipRect(
-                imgui.ImVec2(windowPos.x + inset - over, windowPos.y + inset - over),
-                imgui.ImVec2(windowPos.x + w - inset + over, windowPos.y + h - inset + over),
+                sv(mark.v1, windowPos.x + inset - over, windowPos.y + inset - over),
+                sv(mark.v2, windowPos.x + w - inset + over, windowPos.y + h - inset + over),
                 false)
             -- Overlay stack, bottom to top. CRadar::DrawBlips fixes part of this
             -- order and the rest is ours:
@@ -2499,7 +2505,9 @@ local function renderMap(name)
 
         imgui.SetCursorPos(childStartPos)
         local contentWidth = (baseSize[0] * mapData.zoom[0]) * (12 + 2 * mapOuterMarginSizeInTiles)
-        imgui.Dummy(imgui.ImVec2(contentWidth, contentWidth))
+        local sz = mark.sz
+        sz.x, sz.y = contentWidth, contentWidth
+        imgui.Dummy(sz)
     end
     imgui.EndChild()
     imgui.PopStyleVar()

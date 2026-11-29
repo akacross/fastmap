@@ -28,7 +28,7 @@ local poiM    = require('fastmap.gps.poi')
 local cfgM    = require('fastmap.gps.config')
 local renderM = require('fastmap.gps.render_map')
 
-local M = { _VERSION = '0.1.3' }
+local M = { _VERSION = '0.1.4' }
 
 local band = bit.band
 local sqrt, floor, max, min = math.sqrt, math.floor, math.max, math.min
@@ -742,11 +742,23 @@ function M.renderRouteLayer(drawList, scrollX, scrollY, windowPos, name)
     renderM.renderMapLayer(drawList, scrollX, scrollY, windowPos, name, r, Gps)
 end
 
+-- A map polyline is up. The minimap asks this before cutting a clip per band:
+-- an empty route was eight clip rects and eight calls a frame.
+function M.routeVisible()
+    return Gps ~= nil and Gps.Enable[0] and state.route ~= nil
+end
+
+-- The world ribbon is on. The entry's draw pass stays asleep otherwise: that
+-- subscription shares fastmap's ImGui context, so a pass with nothing to draw
+-- was still a frame, and the minimap could not be held.
+function M.wantsWorld()
+    return M.routeVisible() and Gps.Draw3D[0]
+end
+
 -- Called from the entry's akacross.draw pass.
 function M.drawWorld()
-    if not Gps or not Gps.Enable[0] or not Gps.Draw3D[0] then return end
+    if not M.wantsWorld() then return end
     local r = state.route
-    if not r then return end
     local px, py, pz = playerPos()
     if not px then return end
     renderM.renderWorldRibbon(r, Gps, px, py, pz,

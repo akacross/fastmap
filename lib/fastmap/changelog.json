@@ -1,6 +1,13 @@
 {
     "entries": [
         {
+            "version": "0.2.12",
+            "changes": [
+                "The minimap redraws only when something on it changes unless a 3D GPS route is drawing. Before, owning the route kept it rebuilding on every game frame.",
+                "Built on shared runtime 1.3.0: the interface code uses the Dear ImGui 1.93.1 API and runs on whichever mimgui build you picked."
+            ]
+        },
+        {
             "version": "0.2.11",
             "changes": [
                 "New defaults for a fresh install: a round mini map where the radar was, 602 x 368 at 0.75x with a black border and bigger icons, north-only compass, darker map and stronger turfs; the full map on with the HD texture, a black border and 155 px of screen edge, its compass hidden; both redraw at the monitor's rate. An existing setup keeps its own settings."

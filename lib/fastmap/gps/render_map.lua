@@ -14,7 +14,7 @@ local ffi = require('ffi')
 local imgui = require('akacross.mimgui')
 local drawM = require('akacross.draw')
 
-local M = { _VERSION = '0.1.4' }
+local M = { _VERSION = '0.1.5' }
 
 local sin, cos, sqrt, floor, min, max = math.sin, math.cos, math.sqrt, math.floor, math.min, math.max
 
@@ -43,7 +43,7 @@ end
 local function u32(colour, alpha)
     colScratch.x, colScratch.y, colScratch.z = colour.x, colour.y, colour.z
     colScratch.w = alpha or colour.w
-    return imgui.GetColorU32Vec4(colScratch)
+    return imgui.GetColorU32_Vec4(colScratch)
 end
 
 -- ARGB for the MoonLoader render* functions, which want 0xAARRGGBB.
@@ -173,7 +173,7 @@ function M.renderMapLayer(drawList, scrollX, scrollY, windowPos, name, route, cf
             winW, winH, nil, nil, sx, sy)
         if n >= 2 and inside then
             drawList:AddPolyline(ptsBuf, n, u32(cfg.RouteColor, cfg.TravelledAlpha[0]),
-                false, thickness * 0.75)
+                thickness * 0.75)
         end
     end
 
@@ -189,9 +189,9 @@ function M.renderMapLayer(drawList, scrollX, scrollY, windowPos, name, route, cf
     end
     if n >= 2 and inside then
         if outline > 0 then
-            drawList:AddPolyline(ptsBuf, n, colOutline, false, thickness + outline * 2)
+            drawList:AddPolyline(ptsBuf, n, colOutline, thickness + outline * 2)
         end
-        drawList:AddPolyline(ptsBuf, n, colMain, false, thickness)
+        drawList:AddPolyline(ptsBuf, n, colMain, thickness)
     end
 
     -- The destination marker, from the last projected point.

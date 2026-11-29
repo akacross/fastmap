@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: GPL-3.0-or-later
 script_name("fastmap")
 script_description("Full-screen world map, minimap and a path-node GPS router.")
-script_version("0.2.11")
+script_version("0.2.12")
 script_authors("akacross")
 script_url("https://gitlab.com/akacross/fastmap")
 
@@ -1417,14 +1417,14 @@ windows:add('Fast Map Settings', {
         if imgui.BeginTabBar("##fmTabs") then
             -- A tab per map: they share no settings.
             if imgui.BeginTabItem("Full Map") then
-                if imgui.BeginChild("##fmFullBody", bodySize(), false) then
+                if imgui.BeginChild("##fmFullBody", bodySize()) then
                     settingsM.renderFullMapSettings()
                 end
                 imgui.EndChild()
                 imgui.EndTabItem()
             end
             if imgui.BeginTabItem("Mini Map") then
-                if imgui.BeginChild("##fmMiniBody", bodySize(), false) then
+                if imgui.BeginChild("##fmMiniBody", bodySize()) then
                     settingsM.renderMiniMapSettings()
                 end
                 imgui.EndChild()
@@ -1432,14 +1432,14 @@ windows:add('Fast Map Settings', {
             end
             -- How both maps look, per map (Style in this file).
             if imgui.BeginTabItem("Compass") then
-                if imgui.BeginChild("##fmCompassBody", bodySize(), false) then
+                if imgui.BeginChild("##fmCompassBody", bodySize()) then
                     settingsM.renderCompassSettings()
                 end
                 imgui.EndChild()
                 imgui.EndTabItem()
             end
             if imgui.BeginTabItem("Style") then
-                if imgui.BeginChild("##fmStyleBody", bodySize(), false) then
+                if imgui.BeginChild("##fmStyleBody", bodySize()) then
                     settingsM.renderStyleSettings()
                 end
                 imgui.EndChild()
@@ -1448,35 +1448,35 @@ windows:add('Fast Map Settings', {
             -- Three GPS tabs: Routing picks the road, Tracking follows it, Route
             -- Line paints it (the status and its fix share a tab).
             if imgui.BeginTabItem("Routing") then
-                if imgui.BeginChild("##fmGpsBody", bodySize(), false) then
+                if imgui.BeginChild("##fmGpsBody", bodySize()) then
                     settingsM.renderGpsSettings()
                 end
                 imgui.EndChild()
                 imgui.EndTabItem()
             end
             if imgui.BeginTabItem("Tracking") then
-                if imgui.BeginChild("##fmGpsTrackBody", bodySize(), false) then
+                if imgui.BeginChild("##fmGpsTrackBody", bodySize()) then
                     settingsM.renderGpsTracking()
                 end
                 imgui.EndChild()
                 imgui.EndTabItem()
             end
             if imgui.BeginTabItem("Route Line") then
-                if imgui.BeginChild("##fmGpsLineBody", bodySize(), false) then
+                if imgui.BeginChild("##fmGpsLineBody", bodySize()) then
                     settingsM.renderGpsRouteLine()
                 end
                 imgui.EndChild()
                 imgui.EndTabItem()
             end
             if imgui.BeginTabItem("Keybinds") then
-                if imgui.BeginChild("##fmBindBody", bodySize(), false) then
+                if imgui.BeginChild("##fmBindBody", bodySize()) then
                     bindSet:render()
                 end
                 imgui.EndChild()
                 imgui.EndTabItem()
             end
             if imgui.BeginTabItem("Interface") then
-                if imgui.BeginChild("##fmUiBody", bodySize(), false) then
+                if imgui.BeginChild("##fmUiBody", bodySize()) then
                     -- akacross.interface; the map texture is the tail (one
                     -- texture backs both maps).
                     settingsM.renderInterface(function()
@@ -1620,7 +1620,11 @@ local function drawWorldPass()
 end
 
 function onD3DPresent()
-    worldShown = not terminating and claimSet:owns('gps.route')
+    -- wantsWorld is false with no 3D route (the usual case, Draw3D defaults
+    -- off). An always-true predicate kept this subscription rendering, and
+    -- one subscription that cannot hold forces a real frame for the whole
+    -- context, so the minimap redrew on every game frame.
+    worldShown = not terminating and claimSet:owns('gps.route') and gpsM.wantsWorld()
 end
 
 -- ---------------------------------------------------------------------------
@@ -1632,7 +1636,12 @@ function main()
     if not isSampfuncsLoaded() then log.error('SAMPFUNCS (with CLEO) is required - not starting') return end
     while not isSampAvailable() do wait(100) end
     release:start()   -- the post-update notice, then the startup check when turned on
-    drawM.attach(drawWorldPass, function() return worldShown end)
+    -- While a 3D route is up, record it once per monitor frame. Extra game
+    -- frames would also redraw the minimap: both subscriptions share this
+    -- context, and the host repaints the last ribbon in between.
+    drawM.attach(drawWorldPass, function() return worldShown end, {
+        refresh = function() return windowM.displayHz() end,
+    })
 
 
     -- Open the gate for what is on disk, then fetch the rest (from main: the game
