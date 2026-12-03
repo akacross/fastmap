@@ -14,7 +14,7 @@ local radarM = require('fastmap.radar')
 -- sets it up and pumps it).
 local tilesM = require('fastmap.tiles')
 
-local M = { _VERSION = '0.6.9' }
+local M = { _VERSION = '0.6.10' }
 
 -- Loaded after this module: resolved on first use.
 local captureM
@@ -181,9 +181,30 @@ local mark = {v1 = imgui.ImVec2(0, 0), v2 = imgui.ImVec2(0, 0), v3 = imgui.ImVec
               zonesFlash = {},
               -- what the last MiniMap draw showed (M.minimapHz)
               still = {},
+              -- renderSpriteBlip: sprite id -> its atlas UV rect {u0, v0, u1, v1}, or false
+              rects = {},
               -- Dummy's size. One ImVec2, rewritten, instead of one a draw.
-              sz = imgui.ImVec2(0, 0)}
+              sz = imgui.ImVec2(0, 0),
+              -- renderMap's child start per map, fastmapRenderMap's cursor
+              -- and window size, centerToMapPosition's window size: filled
+              -- from number getters instead of a new ImVec2 per call
+              childStart = {}, cp0 = imgui.ImVec2(0, 0), ws = imgui.ImVec2(0, 0),
+              wsCentre = imgui.ImVec2(0, 0), origin = imgui.ImVec2(0, 0)}
 function mark.sv(v, x, y) v.x, v.y = x, y; return v end
+-- Label sizes memoised per face and px (the compass measured five a frame).
+do
+    local ok, textsize = pcall(require, 'akacross.textsize')
+    mark.textsize = ok and type(textsize) == 'table' and textsize or {
+        size = function(font, px, text)
+            local m = font:CalcTextSizeA(px, 9999.0, 0.0, text)
+            return m.x, m.y
+        end,
+        flush = function() end,
+    }
+    -- fonts are rebuilt with the UI scale: forget their sizes then
+    local okScale, scale = pcall(require, 'akacross.scale')
+    if okScale and type(scale) == 'table' and scale.onRebuild then scale.onRebuild(mark.textsize.flush) end
+end
 function mark.u32(r, g, b, a)
     local c = mark.c
     c.x, c.y, c.z, c.w = r, g, b, a
@@ -920,7 +941,7 @@ local function fastmapZoomAndDrag(name)
 end
 
 local centerToMapPosition = function(mapX, mapY, name)
-    local winSize = imgui.GetWindowSize()
+    local winSize = mark.sv(mark.wsCentre, imgui.GetWindowWidth(), imgui.GetWindowHeight())
             
     local scrollX = mapX - (winSize.x / 2)
     local scrollY = mapY - (winSize.y / 2)
@@ -1002,8 +1023,8 @@ local function fastmapRenderMap(drawList, scrollX, scrollY, windowPos, name)
     local tSize = baseSize[0] * mapData.zoom[0]
     local M = mapOuterMarginSizeInTiles
     local totalTiles = 12 + 2 * M
-    local cp0 = imgui.GetCursorPos()
-    local winSize = imgui.GetWindowSize()
+    local cp0 = mark.sv(mark.cp0, imgui.GetCursorPosX(), imgui.GetCursorPosY())
+    local winSize = mark.sv(mark.ws, imgui.GetWindowWidth(), imgui.GetWindowHeight())
     -- The detail level for tSize-px cells (0 = the overview), and the view's
     -- middle in cells (tile loads are ordered by it).
     local level = tilesM.choose(style, tSize)
@@ -1027,11 +1048,6 @@ local function fastmapRenderMap(drawList, scrollX, scrollY, windowPos, name)
             local ang = getGameRadarOrientation()
             local cos_a = math.cos(ang)
             local sin_a = math.sin(ang)
-            local function rotpt(x, y)
-                local dx = x - px
-                local dy = y - py
-                return px + dx * cos_a - dy * sin_a, py + dx * sin_a + dy * cos_a
-            end
 
             -- Rotation keeps a cell's distance from the pivot: a cell centred
             -- farther than the farthest visible point plus half its diagonal
@@ -1065,10 +1081,15 @@ local function fastmapRenderMap(drawList, scrollX, scrollY, windowPos, name)
                     local s4x = x0 - scrollX + windowPos.x
                     local s4y = y1 - scrollY + windowPos.y
 
-                    local p1x, p1y = rotpt(s1x, s1y)
-                    local p2x, p2y = rotpt(s2x, s2y)
-                    local p3x, p3y = rotpt(s3x, s3y)
-                    local p4x, p4y = rotpt(s4x, s4y)
+                    -- rotated about (px, py); inline, a closure here was built every draw
+                    local ax, ay = s1x - px, s1y - py
+                    local p1x, p1y = px + ax * cos_a - ay * sin_a, py + ax * sin_a + ay * cos_a
+                    ax, ay = s2x - px, s2y - py
+                    local p2x, p2y = px + ax * cos_a - ay * sin_a, py + ax * sin_a + ay * cos_a
+                    ax, ay = s3x - px, s3y - py
+                    local p3x, p3y = px + ax * cos_a - ay * sin_a, py + ax * sin_a + ay * cos_a
+                    ax, ay = s4x - px, s4y - py
+                    local p4x, p4y = px + ax * cos_a - ay * sin_a, py + ax * sin_a + ay * cos_a
 
                     local dx, dy = rx + 0.5 - vx, ry + 0.5 - vy
                     local priority = dx * dx + dy * dy
@@ -1133,6 +1154,36 @@ function mark.timed(name, pass, fn, ...)
     return mark.finish(mark.keys[name][pass], t0, m0, fn(...))
 end
 
+-- Copy game bytes into a kept buffer: a gangzone pointer and fPosition
+-- reference were a new cdata each listed slot.
+do
+    local move
+    for _, sym in ipairs({"RtlMoveMemory", "memmove"}) do
+        pcall(ffi.cdef, string.format(
+            'void fm_move_%s(void* dst, uintptr_t src, size_t n) __asm__("%s");', sym, sym))
+        -- a missing symbol raises on lookup: try the next
+        local ok, fn = pcall(function() return ffi.C["fm_move_" .. sym] end)
+        if ok and fn then move = fn; break end
+    end
+    local buf = ffi.new("uint8_t[24]")  -- stGangzone: 4 floats + 2 uint32
+    local pos = ffi.cast("float*", buf)
+    local col = ffi.cast("uint32_t*", buf + 16)
+    mark.gzBuf, mark.gzPos, mark.gzCol = buf, pos, col
+    if move then
+        function mark.gzRead(addr)
+            move(buf, addr, 24)
+            return pos, col
+        end
+    else
+        local tmp = ffi.new("uint8_t*[1]")
+        function mark.gzRead(addr)
+            tmp[0] = ffi.cast("uint8_t*", addr)
+            ffi.copy(buf, tmp[0], 24)
+            return pos, col
+        end
+    end
+end
+
 local function fastmapGangzones(drawList, scrollX, scrollY, windowPos, name)
     -- DrawRadarGangOverlay runs inside DrawRadarMap: not in interiors or
     -- blips-only.
@@ -1160,10 +1211,20 @@ local function fastmapGangzones(drawList, scrollX, scrollY, windowPos, name)
         local zoom = mapData.zoom[0]
         local cx1, cy1, cx2, cy2 = mapRound.x1, mapRound.y1, mapRound.x2, mapRound.y2
         local ox, oy = windowPos.x - scrollX, windowPos.y - scrollY
+        local gv = mark.gzViews
+        if not gv or gv.of ~= gangZoneData then
+            local P = "struct stGangzonePool"
+            gv = {of = gangZoneData,
+                ptrs = ffi.cast("uintptr_t*", gangZoneData),
+                listed = ffi.cast("int*", ffi.cast("uint8_t*", gangZoneData) + ffi.offsetof(P, "iIsListed"))}
+            mark.gzViews = gv
+        end
+        local ptrs, listed = gv.ptrs, gv.listed
         for i = 0, 1023 do
-            if gangZoneData.iIsListed[i] ~= 0 and gangZoneData.pGangzone[i] ~= nil then
-                local zone = gangZoneData.pGangzone[i]
-                local pos = zone.fPosition
+            if listed[i] ~= 0 then
+                local addr = tonumber(ptrs[i]) or 0
+                if addr ~= 0 then
+                local pos, cols = mark.gzRead(addr)
                 local minX, maxX = math.min(pos[0], pos[2]), math.max(pos[0], pos[2])
                 local minY, maxY = math.min(pos[1], pos[3]), math.max(pos[1], pos[3])
                 local x1, y1, x2, y2, x3, y3, x4, y4
@@ -1197,8 +1258,8 @@ local function fastmapGangzones(drawList, scrollX, scrollY, windowPos, name)
                     -- The flash blend from the packed colours (0xAARRGGBB), no
                     -- tables per zone; the ImVec4 below swaps r and b, as it
                     -- always did.
-                    local dw = zone.dwColor
-                    local alt = zone.dwAltColor or dw
+                    local dw = cols[0]
+                    local alt = cols[1]
                     if alt ~= dw then mark.zonesFlash[name] = true end
                     local r0, ra = bit.band(bit.rshift(dw, 16), 0xFF), bit.band(bit.rshift(alt, 16), 0xFF)
                     local g0, ga = bit.band(bit.rshift(dw, 8), 0xFF), bit.band(bit.rshift(alt, 8), 0xFF)
@@ -1213,6 +1274,7 @@ local function fastmapGangzones(drawList, scrollX, scrollY, windowPos, name)
                     else
                         drawMapZoneRect(drawList, x1, y1, x2, y2, col)
                     end
+                end
                 end
             end
         end
@@ -1422,10 +1484,19 @@ local function renderSpriteBlip(drawList, scrollX, scrollY, windowPos, name, spr
         return
     end
 
-    local u0, v0, u1, v1 = getTextureRect(ICONS_ATLAS, sprite)
-    if not u0 then
+    -- The atlas is constant: each sprite's UV rect is worked out once
+    -- (getTextureRect built a table per icon per draw).
+    local rects = mark.rects
+    local rect = rects[sprite]
+    if rect == nil then
+        local a, b, c, d = getTextureRect(ICONS_ATLAS, sprite)
+        rect = a and {a, b, c, d} or false
+        rects[sprite] = rect
+    end
+    if not rect then
         return
     end
+    local u0, v0, u1, v1 = rect[1], rect[2], rect[3], rect[4]
 
     local mapData = customMapData[name]
     local size = mapData.sizes.Icon[0]
@@ -1487,19 +1558,21 @@ local function fastmapIcons(drawList, scrollX, scrollY, windowPos, name)
     local waypointFound = false
     local waypointX, waypointY
 
+    local tv = mark.traces()
+    local u8, i8, stride = tv.u8, tv.i8, tv.stride
+
     for i = 0, MAX_RADAR_TRACES - 1 do
-        local icon = radarTrace[i]
+        local at = i * stride
 
         -- TRACKING: the game's "slot is live" bit (DrawBlips skips the rest;
         -- they hold stale data).
-        if bit.band(icon.m_Flags1, RADAR_FLAGS1.TRACKING) == 0 then
+        if bit.band(u8[at + tv.flags1], RADAR_FLAGS1.TRACKING) == 0 then
             goto continue
         end
 
         do
-            -- tonumber: an int8_t cdata as a table key is the cdata object and
-            -- would match no integer key.
-            local sprite = tonumber(icon.m_nBlipSprite)
+            -- int8 is a Lua number through the view (no cdata key).
+            local sprite = i8[at + tv.sprite]
             -- Sprites 2..63 except MAP_HERE: exactly the cells of the 4096x128 /
             -- 64px / pad-2 atlas (TORENO, 64, has none). No sprite: a height
             -- marker (fastmapCoordBlips).
@@ -1507,14 +1580,14 @@ local function fastmapIcons(drawList, scrollX, scrollY, windowPos, name)
                 goto continue
             end
 
-            local display, blipType = radarBlipFields(icon.m_Flags2)
+            local display, blipType = radarBlipFields(u8[at + tv.flags2])
 
             -- DrawCoordBlip draws sprites only for BLIPONLY/BOTH too.
             if not blipShowsOnRadar(display) then
                 goto continue
             end
 
-            local worldX, worldY = traceWorldPos(icon, blipType)
+            local worldX, worldY = mark.traceWorldXY(tv, i, blipType)
             if worldX == nil then
                 goto continue
             end
@@ -1535,7 +1608,7 @@ local function fastmapIcons(drawList, scrollX, scrollY, windowPos, name)
 
             -- `!m_bShortRange || zoomedDist <= 1.0 || m_bDrawingMap`, zoomedDist
             -- being |world - origin| / range.
-            if bit.band(icon.m_Flags1, RADAR_FLAGS1.SHORT_RANGE) ~= 0 and not drawingMap then
+            if bit.band(u8[at + tv.flags1], RADAR_FLAGS1.SHORT_RANGE) ~= 0 and not drawingMap then
                 local dx, dy = worldX - originX, worldY - originY
                 if math.sqrt(dx * dx + dy * dy) > radarRange then
                     goto continue
@@ -1589,23 +1662,32 @@ local function fastmapCoordBlips(drawList, scrollX, scrollY, windowPos, name)
     local px, py
     if onRadar then px, py = getCharCoordinates(PLAYER_PED) end
 
+    local tv = mark.traces()
+    local u8, i8, f, stride = tv.u8, tv.i8, tv.f, tv.stride
     for i = 0, MAX_RADAR_TRACES - 1 do
-        local icon = radarTrace[i]
-        if bit.band(icon.m_Flags1, RADAR_FLAGS1.TRACKING) ~= 0 and icon.m_nBlipSprite == RADAR_SPRITE_NONE then
-            local display, blipType, appearance = radarBlipFields(icon.m_Flags2)
-            if blipShowsOnRadar(display) and blipType == BLIP_COORD and not traceIsPlayerMarker(icon, i) then
+        local at = i * stride
+        if bit.band(u8[at + tv.flags1], RADAR_FLAGS1.TRACKING) ~= 0 and i8[at + tv.sprite] == RADAR_SPRITE_NONE then
+            -- The colour / player-marker helpers still want the slot; only a
+            -- used coord blip is fetched whole.
+            local display, blipType, appearance = radarBlipFields(u8[at + tv.flags2])
+            if blipShowsOnRadar(display) and blipType == BLIP_COORD then
+                local icon = radarTrace[i]
+                if not traceIsPlayerMarker(icon, i) then
                 local colour = getTraceStaticColour(icon, appearance)
                 -- CRadar::CalculateBlipAlpha without BLIP_FADE: on the radar a
                 -- blip fades with distance in radar units, `255 - d/6*255`,
                 -- floored at 70 (213 at the rim). The pause map is always 255.
-                if onRadar and bit.band(icon.m_Flags1, RADAR_FLAGS1.BLIP_FADE) == 0 then
-                    local dx, dy = icon.m_vPosition.x - px, icon.m_vPosition.y - py
+                local pxat = i * (stride / 4) + tv.pos
+                local wx, wy, wz = f[pxat], f[pxat + 1], f[pxat + 2]
+                if onRadar and bit.band(u8[at + tv.flags1], RADAR_FLAGS1.BLIP_FADE) == 0 then
+                    local dx, dy = wx - px, wy - py
                     local d = math.sqrt(dx * dx + dy * dy) / miniRange
                     colour.a = math.max(70, 255 - math.floor(d / 6 * 255))
                 end
                 renderCheckpoint(drawList, scrollX, scrollY, windowPos, name,
-                    icon.m_vPosition.x, icon.m_vPosition.y, icon.m_vPosition.z,
+                    wx, wy, wz,
                     0, colour)
+                end
             end
         end
     end
@@ -1810,10 +1892,20 @@ end
 -- it), so a 3d marker without a blip does not appear. To bring them back: a
 -- live marker is m_Atomic ~= nil (plus m_Type ~= 257); m_IsInUse is a
 -- one-frame token Render3dMarkers clears before scripts run.
+-- The used flag is read through one byte pointer: getCheckpoint(i) made a
+-- struct reference (a new cdata) for each of the 32 slots on every draw. Only
+-- a used slot is fetched whole.
 local function fastmapCheckpoints(drawList, scrollX, scrollY, windowPos, name)
+    local bytes = mark.cpBytes
+    if not bytes then
+        bytes = ffi.cast("uint8_t*", checkpointsBase)
+        mark.cpBytes, mark.cpStride = bytes, ffi.sizeof("struct stCheckpoint")
+        mark.cpUsedAt = ffi.offsetof("struct stCheckpoint", "m_IsUsed")
+    end
+    local stride, usedAt = mark.cpStride, mark.cpUsedAt
     for i = 0, 31 do
-        local cp = getCheckpoint(i)
-        if cp.m_IsUsed then
+        if bytes[i * stride + usedAt] ~= 0 then
+            local cp = getCheckpoint(i)
             local p = cp.m_Pos
             renderCheckpoint(drawList, scrollX, scrollY, windowPos, name, p.x, p.y, p.z, cp.m_Type, cp.m_Colour)
         end
@@ -1830,6 +1922,44 @@ local VEHICLE_REFRESH_MS = 100
 local SAMP_CAR_EMPTY = 1004
 local vehicleStyle = {}   -- per pass: what every vehicle shares
 
+-- Views over CRadar::ms_RadarTrace. radarTrace[i] is a new struct reference
+-- in an interpreted loop (the icon/coord/vehicle/player scans call natives).
+function mark.traces()
+    local tv, tr = mark.traceViews, radarTrace
+    if tv and tv.of == tr then return tv end
+    local T = "struct tRadarTrace"
+    tv = {of = tr, u8 = ffi.cast("uint8_t*", tr), i8 = ffi.cast("int8_t*", tr),
+        u16 = ffi.cast("uint16_t*", tr), u32 = ffi.cast("uint32_t*", tr),
+        f = ffi.cast("float*", tr),
+        stride = ffi.sizeof(T), flags1 = ffi.offsetof(T, "m_Flags1"), flags2 = ffi.offsetof(T, "m_Flags2"),
+        sprite = ffi.offsetof(T, "m_nBlipSprite"), handle = ffi.offsetof(T, "m_nEntityHandle") / 4,
+        colour = ffi.offsetof(T, "m_nColour") / 4, size = ffi.offsetof(T, "m_nBlipSize") / 2,
+        pos = ffi.offsetof(T, "m_vPosition") / 4}
+    mark.traceViews = tv
+    return tv
+end
+
+-- World x, y of slot `i` from the views (no struct reference).
+function mark.traceWorldXY(tv, i, blipType)
+    if blipType == BLIP_COORD or blipType == BLIP_CONTACT_POINT then
+        local at = i * (tv.stride / 4) + tv.pos
+        return tv.f[at], tv.f[at + 1]
+    end
+    local handle = tonumber(tv.u32[i * (tv.stride / 4) + tv.handle])
+    if blipType == BLIP_CAR then
+        if doesVehicleExist(handle) then return getCarCoordinates(handle) end
+    elseif blipType == BLIP_CHAR then
+        if doesCharExist(handle) then return getCharCoordinates(handle) end
+    elseif blipType == BLIP_OBJECT then
+        if doesObjectExist(handle) then
+            local a, b, c, d = getObjectCoordinates(handle)
+            if d ~= nil then return b, c end
+            return a, b
+        end
+    end
+    return nil
+end
+
 local function fastmapVehicles(drawList, scrollX, scrollY, windowPos, name)
     if radarTrace == nil then return end
     local snap = mark.veh
@@ -1837,19 +1967,25 @@ local function fastmapVehicles(drawList, scrollX, scrollY, windowPos, name)
     if now - snap.at >= VEHICLE_REFRESH_MS then
         snap.at = now
         local n, xs, ys, zs, cs, big = 0, snap.x, snap.y, snap.z, snap.c, snap.big
+        -- The fields are read through plain pointers into the trace array:
+        -- radarTrace[i] made a struct reference for each of the 175 slots
+        -- (the loop calls natives, so it runs interpreted and nothing is sunk):
+        -- about 1 KB a draw. Only a coloured car's slot is fetched whole.
+        local tv = mark.traces()
+        local u8, i8, u16, u32, stride = tv.u8, tv.i8, tv.u16, tv.u32, tv.stride
         for i = 0, MAX_RADAR_TRACES - 1 do
-            local icon = radarTrace[i]
-            if bit.band(icon.m_Flags1, RADAR_FLAGS1.TRACKING) ~= 0 and icon.m_nBlipSprite == RADAR_SPRITE_NONE then
-                local display, blipType, appearance = radarBlipFields(icon.m_Flags2)
-                local handle = tonumber(icon.m_nEntityHandle)
+            local at = i * stride
+            if bit.band(u8[at + tv.flags1], RADAR_FLAGS1.TRACKING) ~= 0 and i8[at + tv.sprite] == RADAR_SPRITE_NONE then
+                local display, blipType, appearance = radarBlipFields(u8[at + tv.flags2])
+                local handle = tonumber(u32[at / 4 + tv.handle])
                 if blipType == BLIP_CAR and blipShowsOnRadar(display) and doesVehicleExist(handle) then
                     n = n + 1
                     xs[n], ys[n], zs[n] = getCarCoordinates(handle)
-                    big[n] = icon.m_nBlipSize > 1
-                    if icon.m_nColour == SAMP_CAR_EMPTY then
+                    big[n] = u16[at / 2 + tv.size] > 1
+                    if u32[at / 4 + tv.colour] == SAMP_CAR_EMPTY then
                         cs[n] = false
                     else
-                        local c = getTraceStaticColour(icon, appearance)
+                        local c = getTraceStaticColour(radarTrace[i], appearance)
                         cs[n] = mark.u32(c.r / 255, c.g / 255, c.b / 255, c.a / 255)
                     end
                 end
@@ -1918,15 +2054,16 @@ local function refreshPlayers(snap)
     -- SA-MP's (the game's are size 1).
     if radarTrace ~= nil then
         local markers = snap.marker
+        local tv = mark.traces()
+        local u8, i8, u32, stride = tv.u8, tv.i8, tv.u32, tv.stride
         for i = 0, MAX_RADAR_TRACES - 1 do
-            local icon = radarTrace[i]
+            local at = i * stride
             local marker = false
-            if bit.band(icon.m_Flags1, RADAR_FLAGS1.TRACKING) ~= 0 and icon.m_nBlipSprite == RADAR_SPRITE_NONE then
-                local display, blipType = radarBlipFields(icon.m_Flags2)
-                -- tonumber: a cdata key matches no plain id.
-                local id = tonumber(icon.m_nColour)
+            if bit.band(u8[at + tv.flags1], RADAR_FLAGS1.TRACKING) ~= 0 and i8[at + tv.sprite] == RADAR_SPRITE_NONE then
+                local display, blipType = radarBlipFields(u8[at + tv.flags2])
+                local id = tonumber(u32[i * (stride / 4) + tv.colour])
                 if blipShowsOnRadar(display) and blipType == BLIP_COORD and drawn[id] ~= pass
-                   and traceIsPlayerMarker(icon) then
+                   and traceIsPlayerMarker(radarTrace[i]) then
                     drawn[id] = pass
                     marker = id
                     local color = sampGetPlayerColor(id)
@@ -1950,6 +2087,9 @@ local function fastmapPlayers(drawList, scrollX, scrollY, windowPos, name)
         refreshPlayers(snap)
     end
     local ids, peds, traces, colors = snap.id, snap.ped, snap.trace, snap.color
+    -- off-stream markers are read through the trace views: radarTrace[slot]
+    -- and its m_vPosition were two struct references per marker per draw
+    local tv = radarTrace ~= nil and mark.traces() or nil
     for i = 1, snap.n do
         local handle = peds[i]
         if handle then
@@ -1960,10 +2100,13 @@ local function fastmapPlayers(drawList, scrollX, scrollY, windowPos, name)
             end
         else
             -- still that player's marker: a freed slot is reused
-            local icon = radarTrace[traces[i]]
-            if bit.band(icon.m_Flags1, RADAR_FLAGS1.TRACKING) ~= 0 and icon.m_nColour == ids[i] then
-                local p = icon.m_vPosition
-                renderPlayer(drawList, scrollX, scrollY, windowPos, name, p.x, p.y, p.z, colors[i])
+            local slot = traces[i]
+            local at = slot * tv.stride
+            local word = slot * (tv.stride / 4)
+            if bit.band(tv.u8[at + tv.flags1], RADAR_FLAGS1.TRACKING) ~= 0 and tv.u32[word + tv.colour] == ids[i] then
+                local pos = word + tv.pos
+                local f = tv.f
+                renderPlayer(drawList, scrollX, scrollY, windowPos, name, f[pos], f[pos + 1], f[pos + 2], colors[i])
             end
         end
     end
@@ -2013,8 +2156,7 @@ local function fastmapCompass(drawList, scrollX, scrollY, windowPos, name)
 
     local labelW, labelH
     if overlayFont then
-        local m = overlayFont:CalcTextSizeA(labelPx, 9999.0, 0.0, "W")
-        labelW, labelH = m.x, m.y
+        labelW, labelH = mark.textsize.size(overlayFont, labelPx, "W")
     else
         local m = imgui.CalcTextSize("W")   -- first frames, before the atlas exists
         labelW, labelH = m.x, m.y
@@ -2061,9 +2203,9 @@ local function fastmapCompass(drawList, scrollX, scrollY, windowPos, name)
                 drawList:AddRect(sv(mark.v1, left, top), sv(mark.v2, right, bottom), lineCol, cr, borderSize)
             end
             if overlayFont then
-                local ts = overlayFont:CalcTextSizeA(labelPx, 9999.0, 0.0, c.label)
+                local tsX, tsY = mark.textsize.size(overlayFont, labelPx, c.label)
                 drawList:AddTextFontPtr(overlayFont, labelPx,
-                    sv(mark.v3, left + half - (ts.x / 2) + 1, top + half - (ts.y / 2)),
+                    sv(mark.v3, left + half - (tsX / 2) + 1, top + half - (tsY / 2)),
                     letterCol, c.label)
             else
                 local ts = imgui.CalcTextSize(c.label)
@@ -2094,17 +2236,15 @@ local function fastmapMainPlayer(drawList, mapX, mapY, scrollX, scrollY, windowP
 
     local cos_a = math.cos(headingRad)
     local sin_a = math.sin(headingRad)
-    local function rot(x, y)
-        return x * cos_a - y * sin_a, x * sin_a + y * cos_a
-    end
-
     local L = size * 1.0
     local B = size * 1.0
     local W = size * 1.0
 
-    local tipX, tipY = rot(L, 0)
-    local leftX, leftY = rot(-B, -W)
-    local rightX, rightY = rot(-B, W)
+    -- rot(x, y) = (x*cos - y*sin, x*sin + y*cos), written out: the closure
+    -- (and its two upvalues) was built every draw
+    local tipX, tipY = L * cos_a - 0 * sin_a, L * sin_a + 0 * cos_a
+    local leftX, leftY = -B * cos_a - -W * sin_a, -B * sin_a + -W * cos_a
+    local rightX, rightY = -B * cos_a - W * sin_a, -B * sin_a + W * cos_a
 
     -- Scratch vecs: AddTriangle copies them. Three new ImVec2 a draw was the
     -- mainPlayer row's allocation (about 114 KB/s at the game's frame rate).
@@ -2202,8 +2342,8 @@ local function fastmapHorizon(drawList, windowPos, name, radiusPx)
     local half = 1000 * k
     if top >= bottom then return end
     drawMapZoneRect(drawList, cx - half, top, cx + half, bottom,
-        imgui.GetColorU32_Vec4(imgui.ImVec4(HORIZON_COLOUR[1], HORIZON_COLOUR[2],
-            HORIZON_COLOUR[3], HORIZON_COLOUR[4])))
+        mark.u32(HORIZON_COLOUR[1], HORIZON_COLOUR[2],
+            HORIZON_COLOUR[3], HORIZON_COLOUR[4]))
 end
 
 local function fastmapFlightControls(drawList, windowPos, name)
@@ -2244,16 +2384,19 @@ local function fastmapFlightControls(drawList, windowPos, name)
         local rounding = (trackX1 - trackX0) / 2
         local outline = math.max(1.0, borderSize / 2)
 
+        -- Scratch vectors and mark.u32 (ImGui copies them): this drew about
+        -- 15 ImVec2 and 6 ImVec4 a frame in an aircraft.
+        local sv = mark.sv
         drawList:AddRectFilled(
-            imgui.ImVec2(trackX0, trackY0),
-            imgui.ImVec2(trackX1, trackY1),
-            imgui.GetColorU32_Vec4(imgui.ImVec4(10 / 255, 10 / 255, 10 / 255, 100 / 255)),
+            sv(mark.v1, trackX0, trackY0),
+            sv(mark.v2, trackX1, trackY1),
+            mark.u32(10 / 255, 10 / 255, 10 / 255, 100 / 255),
             rounding
         )
         drawList:AddRect(
-            imgui.ImVec2(trackX0, trackY0),
-            imgui.ImVec2(trackX1, trackY1),
-            imgui.GetColorU32_Vec4(imgui.ImVec4(accent.x, accent.y, accent.z, 0.85)),
+            sv(mark.v1, trackX0, trackY0),
+            sv(mark.v2, trackX1, trackY1),
+            mark.u32(accent.x, accent.y, accent.z, 0.85),
             rounding,
             outline
         )
@@ -2273,9 +2416,9 @@ local function fastmapFlightControls(drawList, windowPos, name)
         local lineCX = (trackX0 + trackX1) / 2
 
         drawList:AddRectFilled(
-            imgui.ImVec2(lineCX - lineHalfW, lineY - lineThickness),
-            imgui.ImVec2(lineCX + lineHalfW, lineY),
-            imgui.GetColorU32_Vec4(imgui.ImVec4(200 / 255, 200 / 255, 200 / 255, 200 / 255)),
+            sv(mark.v1, lineCX - lineHalfW, lineY - lineThickness),
+            sv(mark.v2, lineCX + lineHalfW, lineY),
+            mark.u32(200 / 255, 200 / 255, 200 / 255, 200 / 255),
             lineThickness / 2
         )
     end
@@ -2293,9 +2436,10 @@ local function fastmapFlightControls(drawList, windowPos, name)
         local radius = math.min(w, h) * 0.42
         local tickWidth = math.max(1.0, borderSize / 2)
 
+        local sv = mark.sv
         drawList:AddCircle(
-            imgui.ImVec2(cx, cy), radius,
-            imgui.GetColorU32_Vec4(imgui.ImVec4(accent.x, accent.y, accent.z, 0.35)),
+            sv(mark.v1, cx, cy), radius,
+            mark.u32(accent.x, accent.y, accent.z, 0.35),
             48,
             tickWidth
         )
@@ -2308,14 +2452,14 @@ local function fastmapFlightControls(drawList, windowPos, name)
             local isMarker = tick == 0
             local inner = radius * (isMarker and 0.78 or 0.90)
             drawList:AddLine(
-                imgui.ImVec2(cx + ux * inner, cy + uy * inner),
-                imgui.ImVec2(cx + ux * radius, cy + uy * radius),
-                imgui.GetColorU32_Vec4(imgui.ImVec4(
+                sv(mark.v1, cx + ux * inner, cy + uy * inner),
+                sv(mark.v2, cx + ux * radius, cy + uy * radius),
+                mark.u32(
                     isMarker and accent.x or 1.0,
                     isMarker and accent.y or 1.0,
                     isMarker and accent.z or 1.0,
                     isMarker and 0.95 or 0.4
-                )),
+                ),
                 isMarker and (tickWidth * 2) or tickWidth
             )
         end
@@ -2324,10 +2468,10 @@ local function fastmapFlightControls(drawList, windowPos, name)
         local indexHalf = radius * 0.07
         local indexTop = cy - radius - indexHalf * 2
         drawList:AddTriangleFilled(
-            imgui.ImVec2(cx, cy - radius),
-            imgui.ImVec2(cx - indexHalf, indexTop),
-            imgui.ImVec2(cx + indexHalf, indexTop),
-            imgui.GetColorU32_Vec4(imgui.ImVec4(1, 1, 1, 0.9))
+            sv(mark.v1, cx, cy - radius),
+            sv(mark.v2, cx - indexHalf, indexTop),
+            sv(mark.v3, cx + indexHalf, indexTop),
+            mark.u32(1, 1, 1, 0.9)
         )
     end
 end
@@ -2335,10 +2479,13 @@ end
 local function renderMap(name)
     mark.orientCaching, mark.orient = true, nil
     local mapData = customMapData[name]
-    imgui.SetCursorPos(imgui.ImVec2(0, 0))
+    imgui.SetCursorPos(mark.origin)   -- (0, 0), never written
     imgui.PushStyleVar(imgui.StyleVar.ItemSpacing, windowSpacing)
     if imgui.BeginChild("MapScrollRegion", mapData.childSize, imgui.ChildFlags.None, imgui.WindowFlags.NoScrollbar + imgui.WindowFlags.NoScrollWithMouse) then
-        local childStartPos = imgui.GetCursorPos()
+        -- one vector per map, refilled from the number getters
+        local childStartPos = mark.childStart[name]
+        if not childStartPos then childStartPos = imgui.ImVec2(0, 0); mark.childStart[name] = childStartPos end
+        childStartPos.x, childStartPos.y = imgui.GetCursorPosX(), imgui.GetCursorPosY()
         local playerX, playerY, playerZ = getCharCoordinates(PLAYER_PED)
         if name == "MiniMap" then
             if not FastMap.FixedNorth[0] then
@@ -2360,11 +2507,11 @@ local function renderMap(name)
 
         -- The radar's state for this frame; the full map keeps the defaults.
         local blank, radiusPx = false, 0
-        mapDrawn, blipsOnly, drawTint = true, false, imgui.GetColorU32_Vec4(imgui.ImVec4(1, 1, 1, 1))
+        mapDrawn, blipsOnly, drawTint = true, false, mark.u32(1, 1, 1, 1)
         local look = styleOf(name)
         if look then
             local b = look.MapBrightness[0]
-            mapTint = imgui.GetColorU32_Vec4(imgui.ImVec4(b, b, b, look.MapOpacity[0]))
+            mapTint = mark.u32(b, b, b, look.MapOpacity[0])
         else
             mapTint = drawTint
         end

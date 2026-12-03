@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: GPL-3.0-or-later
 script_name("fastmap")
 script_description("Full-screen world map, minimap and a path-node GPS router.")
-script_version("0.2.13")
+script_version("0.2.14")
 script_authors("akacross")
 script_url("https://github.com/akacross/fastmap")
 
@@ -1240,11 +1240,13 @@ end
 -- Both maps draw their own frame: ImGui's is held at zero (no circular window,
 -- and its rounded rect is a 12-gon); lib/fastmap/fastmap.lua strokes the
 -- outline it cut the map to. WindowBg stays transparent.
+-- PushStyleVar copies the vector: one kept zero, not a new ImVec2 per draw.
+local MAP_WINDOW_PADDING = imgui.ImVec2(0, 0)
 local function mapWindowStyle(p)
     p:color(imgui.Col.WindowBg, noBackground)
     p:varFloat(imgui.StyleVar.WindowBorderSize, 0)
     p:varFloat(imgui.StyleVar.WindowRounding, 0)
-    p:varVec2(imgui.StyleVar.WindowPadding, imgui.ImVec2(0, 0))
+    p:varVec2(imgui.StyleVar.WindowPadding, MAP_WINDOW_PADDING)
 end
 
 menu.FastMap.style = mapWindowStyle

@@ -1,6 +1,13 @@
 {
     "entries": [
         {
+            "version": "0.2.14",
+            "changes": [
+                "The minimap, its icons, gang zones and map tiles build far less garbage each frame, so there are fewer short stutters while driving into new areas.",
+                "Built on shared runtime 1.4.3."
+            ]
+        },
+        {
             "version": "0.2.13",
             "changes": [
                 "Updates and repairs now come from updates.akacross.com, with GitHub as the fallback when it is down; GitLab is no longer used. Built on shared runtime 1.4.0."

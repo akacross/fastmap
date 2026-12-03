@@ -35,7 +35,7 @@
 
 local textures = require('akacross.textures')
 
-local M = { _VERSION = '0.2.4' }
+local M = { _VERSION = '0.2.5' }
 
 local GRID = 12
 -- Overview texels per cell: 4096 / 12 (build_map_assets.py's overview size).
@@ -205,6 +205,11 @@ function M.setup(opts)
         exists = function() return true end,
         -- Only trouble is worth a line ("texture loader: ..." is the loader
         -- choosing sync reads over lanes).
+        -- Tile bytes land in a reused FFI buffer, not a ~130 KB Lua string per
+        -- tile on the game thread (akacross.textures `buffers`). false reverts.
+        buffers = true,
+        -- the per-tile "read ... ms" line is a trace: not built unless wanted
+        traceOn = function() return log.enabled('trace') end,
         debug = function(message)
             if message:find('^texture loader:') then
                 log.debug(message)
