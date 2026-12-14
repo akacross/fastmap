@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: GPL-3.0-or-later
 script_name("fastmap")
 script_description("Full-screen world map, minimap and a path-node GPS router.")
-script_version("0.2.14")
+script_version("0.2.15")
 script_authors("akacross")
 script_url("https://github.com/akacross/fastmap")
 
@@ -394,41 +394,6 @@ function safeGetPlayerColor(id, default)
     return playerM.color(id, default)
 end
 
---- Cell rect for one sprite in a packed atlas: its page and place on that page.
-function computeAtlasRect(a, id)
-    local W, H = a.atlas_sizes[1][1], a.atlas_sizes[1][2]
-    local cw, ch = a.cell_size[1], a.cell_size[2]
-    local p = a.padding or 0
-    local cols = math.floor((W + p) / (cw + p))
-    local per = cols * math.floor((H + p) / (ch + p))
-    local base = a.first_id or 0
-    local rel = id - base
-    if rel < 0 then return nil end
-    local idx = rel % per
-    return {
-        atlas = math.floor(rel / per),
-        x = p + (idx % cols) * (cw + p),
-        y = p + math.floor(idx / cols) * (ch + p),
-        w = cw, h = ch,
-    }
-end
-
---- UV rect for one sprite. Returns nothing for an id beyond the last atlas
---- page, which the callers treat as "do not draw".
-function getTextureRect(a, id)
-    local rec = computeAtlasRect(a, id)
-    if not rec then return end
-    local page = (rec.atlas or 0) + 1
-
-    local sizes = a.atlas_sizes[page]
-    if not sizes then return end
-    local W, H = sizes[1], sizes[2]
-    local u0, v0 = rec.x / W, rec.y / H
-    local u1, v1 = (rec.x + rec.w) / W, (rec.y + rec.h) / H
-
-    return u0, v0, u1, v1
-end
-
 --- Streamed players within maxDist (-1 = unlimited), nearest first, for the
 --- map's player blips.
 function getVisiblePlayers(maxDist)
@@ -777,6 +742,17 @@ local bindSet = hotkeysM.set{binds = Keybinds, rows = KEYBIND_ROWS, menu = Windo
 -- Globals: fastmap.lua indexes imguiTextures directly.
 waitAndLoadTexture = texturesM.want
 
+-- One overview at a time: "mapHD" with the HD toggle on, else "map".
+local function overviewInUse() return FastMap.UseHD[0] and "mapHD" or "map" end
+
+-- The overview not in use is freed once a render has drawn the one in use: a
+-- frame the overlay host still holds may show the old one until then.
+local function settleOverview()
+    local using = overviewInUse()
+    local other = using == "map" and "mapHD" or "map"
+    if imguiTextures[other] ~= nil and fastmapM.lastOverview() == using then texturesM.release(other) end
+end
+
 -- ---------------------------------------------------------------------------
 -- Config
 -- ---------------------------------------------------------------------------
@@ -899,7 +875,7 @@ local function downloadAssets(missing)
         checkAssets()
         if ok then
             log.info("map assets ready")
-            texturesM.want("map")
+            texturesM.want(overviewInUse())
             texturesM.want("mapIcons")
         end
     end)
@@ -1197,10 +1173,9 @@ app = appM.new{
             {name = 'mapOverlay', size = mapOverlayFontPx, path = compassFontPath},
         },
     },
-    -- The base map and icons always (the MiniMap is on by default); mapHD when
-    -- the HD toggle asks.
+    -- The overview in use and the icons (the MiniMap is on by default).
     onInit = function()
-        texturesM.want("map")
+        texturesM.want(overviewInUse())
         texturesM.want("mapIcons")
     end,
 }
@@ -1393,6 +1368,23 @@ local FOOTER_H = 34   -- design px reserved below the tab bodies
 --- Height for a tab body: measured (akacross.style).
 local bodySize = styleM.tabBodySize
 
+-- Save / Reset to defaults / Close (akacross.style).
+local settingsFooter = styleM.footer{
+    save = function()
+        cfg:save()
+        notification.Notification(scriptName, "Settings saved.", "success", 5.0)
+    end,
+    reset = function()
+        cfg:reset()
+        bindSet:reset()   -- cjc cannot reset binds; the set restores its own
+        -- The reset rewrote Settings.uiScale under the Interface tab.
+        settingsM.resync()
+        app:requestScale()
+        notification.Notification(scriptName, "Settings reset to defaults.", "warn", 6.0)
+    end,
+    close = function() Windows.states.Settings[0] = false end,
+}
+
 windows:add('Fast Map Settings', {
     open = Windows.states.Settings,
     pos = Windows.positions.Settings,
@@ -1492,7 +1484,13 @@ windows:add('Fast Map Settings', {
                         imgui_funcs.CustomTooltip("The satellite map instead of the drawn one, on both maps.\nZoomed in, both can draw sharper detail tiles: see Detail tiles below.")
                         renderDetailTiles()
                     end)
-                        updateUiM.section(release)
+                end
+                imgui.EndChild()
+                imgui.EndTabItem()
+            end
+            if imgui.BeginTabItem("Updates") then
+                if imgui.BeginChild("##fmUpdBody", bodySize()) then
+                    updateUiM.tab(release)
                 end
                 imgui.EndChild()
                 imgui.EndTabItem()
@@ -1500,23 +1498,7 @@ windows:add('Fast Map Settings', {
             imgui.EndTabBar()
         end
 
-        -- Footer: outside every child, so it cannot be scrolled away from.
-        imgui.Separator()
-        if imgui.Button("Save") then
-            cfg:save()
-            notification.Notification(scriptName, "Settings saved.", "success", 5.0)
-        end
-        imgui.SameLine()
-        if imgui.Button("Reset to defaults") then
-            cfg:reset()
-            bindSet:reset()   -- cjc cannot reset binds; the set restores its own
-            -- The reset rewrote Settings.uiScale under the Interface tab.
-            settingsM.resync()
-            app:requestScale()
-            notification.Notification(scriptName, "Settings reset to defaults.", "warn", 6.0)
-        end
-        imgui.SameLine()
-        if imgui.Button("Close") then Windows.states.Settings[0] = false end
+        settingsFooter()
     end,
 })
 
@@ -1658,7 +1640,7 @@ function main()
         if not ok then log.warn("asset sync failed: %s", tostring(message)) end
         if (count or 0) > 0 then
             log.info("%d map asset(s) updated", count)
-            texturesM.want("map")
+            texturesM.want(overviewInUse())
             texturesM.want("mapIcons")
         end
         downloadAssets(checkAssets())
@@ -1954,6 +1936,7 @@ function main()
         timed('thread:fastmap/keys', keys)
         timed('thread:fastmap/radar', radar)
         timed('thread:fastmap/textures', texturesM.pump)
+        settleOverview()
         -- After the overview's pump: it frees tiles, in the main loop, never
         -- inside a frame that may have drawn them.
         timed('thread:fastmap/tiles', tilesM.pump)

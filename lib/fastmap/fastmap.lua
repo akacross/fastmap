@@ -8,13 +8,14 @@
 
 local ffi = require('ffi')
 local imgui = require('akacross.mimgui')
+local atlasRect = require('akacross.textures').atlasRect
 -- The game's own radar state (visibility, range, draw mode). A leaf.
 local radarM = require('fastmap.radar')
 -- The detail tiles drawn over the overview when zoomed in (a leaf; the entry
 -- sets it up and pumps it).
 local tilesM = require('fastmap.tiles')
 
-local M = { _VERSION = '0.6.10' }
+local M = { _VERSION = '0.6.12' }
 
 -- Loaded after this module: resolved on first use.
 local captureM
@@ -29,6 +30,10 @@ local function gps()
     gpsM = gpsM or require('fastmap.gps')
     return gpsM
 end
+
+-- The overview ("map" or "mapHD") the last render drew: the other one is in
+-- no frame from then on (M.lastOverview).
+local lastOverview
 
 -- MiniMap rotate-with-camera state, set per frame by renderMap.
 local currentMapRotationEnabled = false
@@ -1018,6 +1023,7 @@ local function fastmapRenderMap(drawList, scrollX, scrollY, windowPos, name)
     if not texture then
         return
     end
+    lastOverview = style
 
     local mapData = customMapData[name]
     local tSize = baseSize[0] * mapData.zoom[0]
@@ -1484,12 +1490,11 @@ local function renderSpriteBlip(drawList, scrollX, scrollY, windowPos, name, spr
         return
     end
 
-    -- The atlas is constant: each sprite's UV rect is worked out once
-    -- (getTextureRect built a table per icon per draw).
+    -- The atlas is constant: each sprite's UV rect is worked out once.
     local rects = mark.rects
     local rect = rects[sprite]
     if rect == nil then
-        local a, b, c, d = getTextureRect(ICONS_ATLAS, sprite)
+        local a, b, c, d = atlasRect(ICONS_ATLAS, sprite)
         rect = a and {a, b, c, d} or false
         rects[sprite] = rect
     end
@@ -2712,6 +2717,8 @@ M.getGameRadarOrientation = getGameRadarOrientation
 
 -- The rotation state renderMap set for the window it draws (enabled, the
 -- world position rotated about); valid only while renderMap runs.
+function M.lastOverview() return lastOverview end
+
 function M.mapRotation()
     return currentMapRotationEnabled, currentMapRotationCenterX, currentMapRotationCenterY
 end

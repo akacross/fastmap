@@ -2,7 +2,7 @@
 local textures = require('akacross.textures')
 local imgui = require('akacross.mimgui')
 
-local M = { _VERSION = '0.2.2' }
+local M = { _VERSION = '0.2.3' }
 -- asset messages go to the script's logger (logs\akacross.log); bound late
 local logM = require('akacross.log')
 local logAssets = logM.scope('assets')
@@ -34,5 +34,7 @@ local loader = textures.new{
 
 function M.pump() return loader:pump() end
 function M.want(name) return loader:want(name) end
+-- From the main loop only, once no frame can still draw it.
+function M.release(name) return loader:release(name) end
 
 return M

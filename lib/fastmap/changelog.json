@@ -1,6 +1,16 @@
 {
     "entries": [
         {
+            "version": "0.2.15",
+            "changes": [
+                "Checking for updates, the beta channel and the shared runtime have an Updates tab of their own, apart from the interface settings. It also says when the mod runs on an older copy of the shared runtime until it updates.",
+                "Only the map overview in use is loaded, so turning HD on no longer keeps both 11 MB overviews in memory.",
+                "Map icons are found in their sheet with the shared runtime's lookup, the same one autobind uses.",
+                "The Save, Reset to defaults and Close buttons under the settings come from the shared runtime, the same row every mod uses.",
+                "Built on shared runtime 1.4.4."
+            ]
+        },
+        {
             "version": "0.2.14",
             "changes": [
                 "The minimap, its icons, gang zones and map tiles build far less garbage each frame, so there are fewer short stutters while driving into new areas.",
