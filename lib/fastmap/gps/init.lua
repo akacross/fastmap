@@ -43,7 +43,9 @@ local sqrt, floor, max, min = math.sqrt, math.floor, math.max, math.min
 -- 175 * 0x28 == 0xBAA248 where vec2DRadarOrigin begins (docs/RADAR_MEMORY.md).
 -- Named gpsRadarTrace: fastmap already cdef'd tRadarTrace in this state.
 -- ---------------------------------------------------------------------------
-ffi.cdef[[
+local platform = require('akacross.platform')
+-- ReSAMP's (64-bit) has a real pointer for entryExit
+ffi.cdef((([[
 typedef struct {
     uint32_t colour;         /* 0x00 - SA-MP stores the player id here on player blips */
     uint32_t entityHandle;   /* 0x04 */
@@ -53,14 +55,14 @@ typedef struct {
     float    sphereRadius;   /* 0x18 */
     uint16_t blipSize;       /* 0x1C */
     uint16_t _pad1;
-    uint32_t entryExit;      /* 0x20 */
+    ENTRY_EXIT entryExit;      /* 0x20 */
     int8_t   sprite;         /* 0x24 */
     uint8_t  flags1;         /* 0x25 */
     uint8_t  flags2;         /* 0x26 */
     uint8_t  _pad2;
 } gpsRadarTrace;
-]]
-assert(ffi.sizeof('gpsRadarTrace') == 0x28, 'gps: gpsRadarTrace must be 0x28 bytes')
+]]):gsub('ENTRY_EXIT', platform.x64 and 'void*' or 'uint32_t')))
+assert(ffi.sizeof('gpsRadarTrace') == (platform.x64 and 0x30 or 0x28), 'gps: gpsRadarTrace must be 0x28 bytes')
 
 local RADAR_TRACE_ADDR   = 0xBA86F0
 local RADAR_TRACE_COUNT  = 175
@@ -73,7 +75,7 @@ local function traces()
     if radarTrace == nil then
         -- MOONDEV: game memory is off limits, so no waypoint.
         if MOONDEV then return nil end
-        local ok, ptr = pcall(ffi.cast, 'gpsRadarTrace*', RADAR_TRACE_ADDR)
+        local ok, ptr = pcall(platform.ptr, 'gpsRadarTrace*', RADAR_TRACE_ADDR)
         if not ok then return nil end
         radarTrace = ptr
     end

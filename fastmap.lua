@@ -194,7 +194,9 @@ local function bootstrapDeps()
     fetch(url, path, function(file) return loadfile(file) ~= nil end)
     return true
 end
-if bootstrapDeps() then
+-- 64-bit (ReSAMP's MoonLoader): the releases it would fetch are 32-bit, and deps.lua is
+-- installed in lib64. bootstrapDeps itself stays the shared copy (entry_check).
+if not (jit and jit.arch == 'x64') and bootstrapDeps() then
     function main() wait(-1) end
     return
 end
@@ -1870,7 +1872,7 @@ function main()
         while sampGetGamestate() ~= 3 do wait(500) end
 
         local ok, err = pcall(function()
-            radarTrace = modules.ffi.cast("struct tRadarTrace*", 0xBA86F0)
+            radarTrace = require('akacross.platform').ptr("struct tRadarTrace*", 0xBA86F0)
         end)
         if not ok then
             log.error("could not read the radar trace: %s", tostring(err))

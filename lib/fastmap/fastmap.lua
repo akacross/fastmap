@@ -65,7 +65,10 @@ local function styleOf(name)
     return st and st[name]
 end
 
-ffi.cdef[[
+-- ReSAMP's own arrays on 64-bit: a real pointer in each trace, bytes for the zones in use
+local platform = require('akacross.platform')
+local game = platform.game
+ffi.cdef((([[
     typedef int int32_t;
 
     typedef struct { float x, y, z; } CVector;
@@ -88,7 +91,7 @@ ffi.cdef[[
            trace after slot 0 is read from the wrong offset. uint32 matches
            the in-game layout on both 32- and 64-bit; FastMap never dereferences
            this field (SA-MP never creates interior-door blips). */
-        uint32_t    m_EntryExitPoolInd;
+        ENTRY_EXIT  m_EntryExitPoolInd;
         eRadarSprite m_nBlipSprite;
         uint8_t      m_Flags1;
         uint8_t      m_Flags2;
@@ -103,7 +106,7 @@ ffi.cdef[[
 
 	struct stGangzonePool {
 		struct stGangzone *pGangzone[1024];
-		int iIsListed[1024];
+		LISTED iIsListed[1024];
 	};
 
     struct stCheckpoint {
@@ -121,9 +124,9 @@ ffi.cdef[[
         float       m_DistToCam2D;
         float       m_MultiSize;
     };
-]]
+]]):gsub('ENTRY_EXIT', game and 'void*' or 'uint32_t'):gsub('LISTED', game and 'uint8_t' or 'int')))
 
-local checkpointsBase = ffi.cast("struct stCheckpoint*", 0xC7F158)
+local checkpointsBase = platform.ptr("struct stCheckpoint*", 0xC7F158)
 local function getCheckpoint(index) 
     if index >= 0 and index < 32 then 
         return checkpointsBase[index]
@@ -231,6 +234,10 @@ local function getPointAtAndCamera(range)
     -- screen) and on moondev (game addresses are zero-filled).
     if MOONDEV or not doesCharExist(PLAYER_PED) then
         return 0, 0, 0, 0, 0, 0
+    end
+    if game then
+        local sx, sy, sz, tx, ty, tz = game.getCameraTarget(range or 15.0, 0, 0, 0)
+        return tx, ty, tz, sx, sy, sz
     end
     Find3rdPersonCamTargetVector(
         CCamera,
@@ -1222,7 +1229,7 @@ local function fastmapGangzones(drawList, scrollX, scrollY, windowPos, name)
             local P = "struct stGangzonePool"
             gv = {of = gangZoneData,
                 ptrs = ffi.cast("uintptr_t*", gangZoneData),
-                listed = ffi.cast("int*", ffi.cast("uint8_t*", gangZoneData) + ffi.offsetof(P, "iIsListed"))}
+                listed = ffi.cast(game and "uint8_t*" or "int*", ffi.cast("uint8_t*", gangZoneData) + ffi.offsetof(P, "iIsListed"))}
             mark.gzViews = gv
         end
         local ptrs, listed = gv.ptrs, gv.listed
@@ -1322,7 +1329,7 @@ end
 
 -- CHudColours::m_aColours, read live (15 CRGBA entries; indices are
 -- eHudColours).
-local hudColours = ffi.cast("CRGBA*", 0xBAB22C)
+local hudColours = platform.ptr("CRGBA*", 0xBAB22C)
 local HUD_RED, HUD_BLUE = 0, 13
 
 local function hudRGBA(index)
@@ -1339,7 +1346,7 @@ local function getRadarTraceColour(colour, bright, friendly)
     if MOONDEV then   -- game code is not mapped
         return { r = 255, g = 255, b = 255, a = 255 }
     end
-    local c = nativeTraceColour(colour, bright, friendly)
+    local c = game and game.getRadarTraceColour(colour, bright, friendly) or nativeTraceColour(colour, bright, friendly)
     return {
         r = bit.band(bit.rshift(c, 24), 0xFF),
         g = bit.band(bit.rshift(c, 16), 0xFF),
@@ -2278,7 +2285,20 @@ local WEAPON_PARACHUTE = 46
 -- CEntity::m_matrix (CPlaceable + 0x14) is RwMatrix-shaped: right at 0x00,
 -- forward at 0x10, up at 0x20, each with a filler word - right.z is float 2,
 -- up.z float 10.
+-- The z of the car's right, forward and up axes. 64-bit: from points a unit away.
+local function vehicleAxesZ(car)
+    local _, _, z = getOffsetFromCarInWorldCoords(car, 0, 0, 0)
+    local _, _, right = getOffsetFromCarInWorldCoords(car, 1, 0, 0)
+    local _, _, forward = getOffsetFromCarInWorldCoords(car, 0, 1, 0)
+    local _, _, up = getOffsetFromCarInWorldCoords(car, 0, 0, 1)
+    return right - z, forward - z, up - z
+end
+
 local function getVehicleRollAngle(car)
+    if game then
+        local right, _, up = vehicleAxesZ(car)
+        return math.atan2(-right, up)
+    end
     local pVeh = getCarPointer(car)
     if pVeh == nil or pVeh == 0 then
         return nil
@@ -2297,6 +2317,10 @@ end
 -- The pitch DrawRadarMap feeds its horizon: atan2(-forward.z, up.z), forward.z
 -- being float 6.
 local function getVehiclePitchAngle(car)
+    if game then
+        local _, forward, up = vehicleAxesZ(car)
+        return math.atan2(-forward, up)
+    end
     local pVeh = getCarPointer(car)
     if pVeh == nil or pVeh == 0 then
         return nil

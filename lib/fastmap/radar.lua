@@ -19,6 +19,8 @@ local ffi = require('ffi')
 local bit = require('bit')
 
 local M = { _VERSION = '0.1.3' }
+local platform = require('akacross.platform')
+local ptr = platform.ptr   -- the address on 32-bit, ReSAMP's own variable on 64-bit
 
 -- ---------------------------------------------------------------------------
 -- Addresses (docs/RADAR_PARITY.md)
@@ -26,25 +28,25 @@ local M = { _VERSION = '0.1.3' }
 -- FrontEndMenuManager is 0xBA6748 (MenuManager.cpp:21). Offsets counted from
 -- MenuManager.h: m_bHudOn +0x21 and m_nRadarMode +0x24 are the two bytes
 -- SA-MP's radar toggle writes, which pins the count.
-local pMenuActive       = ffi.cast('uint8_t*', 0xBA67A4)  -- m_bMenuActive, +0x5C
-local pActivateMenuNext = ffi.cast('uint8_t*', 0xBA677B)  -- m_bActivateMenuNextFrame, +0x33
-local pRadarMode        = ffi.cast('int32_t*', 0xBA676C)  -- m_nRadarMode, +0x24
+local pMenuActive       = ptr('uint8_t*', 0xBA67A4)  -- m_bMenuActive, +0x5C
+local pActivateMenuNext = ptr('uint8_t*', 0xBA677B)  -- m_bActivateMenuNextFrame, +0x33
+local pRadarMode        = ptr('int32_t*', 0xBA676C)  -- m_nRadarMode, +0x24
 
 -- TheCamera is 0xB6F028 (Camera.cpp:10). m_bWideScreenOn is the 38th of the
 -- bools that open CCamera after CPlaceable (0x18); m_fFadeAlpha is the float
 -- after the header's own field_BF8.
-local pWideScreen       = ffi.cast('uint8_t*', 0xB6F065)  -- +0x3D
-local pFadeAlpha        = ffi.cast('float*',   0xB6FC24)  -- +0xBFC
+local pWideScreen       = ptr('uint8_t*', 0xB6F065)  -- +0x3D
+local pFadeAlpha        = ptr('float*',   0xB6FC24)  -- +0xBFC
 
-local pScriptNoRadar    = ffi.cast('uint8_t*', 0xBAA3FB)  -- CHud::bScriptDontDisplayRadar
-local pItemToFlash      = ffi.cast('int16_t*', 0xBAB1DC)  -- CHud::m_ItemToFlash (eHudItem : int16)
-local pDrawingVital     = ffi.cast('uint8_t*', 0xBAB1DE)  -- CHud::bDrawingVitalStats
-local pExitEnterState   = ffi.cast('int32_t*', 0x96A7CC)  -- CEntryExitManager::ms_exitEnterState
-local pReplayMode       = ffi.cast('int8_t*',  0xA43088)  -- CReplay::Mode (eReplayMode : int8)
-local pTakePhoto        = ffi.cast('uint8_t*', 0xC8A7C1)  -- CWeapon::ms_bTakePhoto
-local pCineyCamFrame    = ffi.cast('uint32_t*', 0xB6EC40) -- gbCineyCamProcessedOnFrame
-local pFrameCounter     = ffi.cast('uint32_t*', 0xB7CB4C) -- CTimer::m_FrameCounter
-local pRadarZoomValue   = ffi.cast('uint8_t*', 0xA444A3)  -- CTheScripts::RadarZoomValue
+local pScriptNoRadar    = ptr('uint8_t*', 0xBAA3FB)  -- CHud::bScriptDontDisplayRadar
+local pItemToFlash      = ptr('int16_t*', 0xBAB1DC)  -- CHud::m_ItemToFlash (eHudItem : int16)
+local pDrawingVital     = ptr('uint8_t*', 0xBAB1DE)  -- CHud::bDrawingVitalStats
+local pExitEnterState   = ptr('int32_t*', 0x96A7CC)  -- CEntryExitManager::ms_exitEnterState
+local pReplayMode       = ptr('int8_t*',  0xA43088)  -- CReplay::Mode (eReplayMode : int8)
+local pTakePhoto        = ptr('uint8_t*', 0xC8A7C1)  -- CWeapon::ms_bTakePhoto
+local pCineyCamFrame    = ptr('uint32_t*', 0xB6EC40) -- gbCineyCamProcessedOnFrame
+local pFrameCounter     = ptr('uint32_t*', 0xB7CB4C) -- CTimer::m_FrameCounter
+local pRadarZoomValue   = ptr('uint8_t*', 0xA444A3)  -- CTheScripts::RadarZoomValue
 
 local RADAR_MODE_BLIPS_ONLY, RADAR_MODE_OFF = 1, 2
 local ITEM_RADAR = 8
@@ -216,6 +218,7 @@ end
 -- adds m_nLastCollisionTime (0x38) and a flags word (0x3C), so the vector is
 -- at 0x40. Per-frame velocity (RADAR_MIN_SPEED / RADAR_MAX_SPEED's unit).
 local function vehicleMoveSpeed(car)
+    if platform.x64 then return getCarSpeed(car) / 50 end   -- m/s to per-frame
     local ptr = getCarPointer(car)
     if ptr == nil or ptr == 0 then
         return 0
