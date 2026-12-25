@@ -18,7 +18,7 @@
 local ffi = require('ffi')
 local bit = require('bit')
 
-local M = { _VERSION = '0.1.3' }
+local M = { _VERSION = '0.1.4' }
 local platform = require('akacross.platform')
 local ptr = platform.ptr   -- the address on 32-bit, ReSAMP's own variable on 64-bit
 

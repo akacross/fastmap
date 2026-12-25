@@ -1,6 +1,14 @@
 {
     "entries": [
         {
+            "version": "0.2.16",
+            "changes": [
+                "Also runs in ReSAMP, the 64-bit game, from the same release: the 64-bit files are downloaded and repaired there, the 32-bit files here. Nothing changes on 32-bit.",
+                "In ReSAMP the map, blips, gang zones, checkpoints and GPS route read the 64-bit game's own radar.",
+                "Built on shared runtime 1.5.0."
+            ]
+        },
+        {
             "version": "0.2.15",
             "changes": [
                 "Checking for updates, the beta channel and the shared runtime have an Updates tab of their own, apart from the interface settings. It also says when the mod runs on an older copy of the shared runtime until it updates.",

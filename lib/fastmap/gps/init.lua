@@ -28,7 +28,7 @@ local poiM    = require('fastmap.gps.poi')
 local cfgM    = require('fastmap.gps.config')
 local renderM = require('fastmap.gps.render_map')
 
-local M = { _VERSION = '0.1.4' }
+local M = { _VERSION = '0.1.5' }
 
 local band = bit.band
 local sqrt, floor, max, min = math.sqrt, math.floor, math.max, math.min

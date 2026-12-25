@@ -15,7 +15,7 @@ local radarM = require('fastmap.radar')
 -- sets it up and pumps it).
 local tilesM = require('fastmap.tiles')
 
-local M = { _VERSION = '0.6.12' }
+local M = { _VERSION = '0.6.13' }
 
 -- Loaded after this module: resolved on first use.
 local captureM
